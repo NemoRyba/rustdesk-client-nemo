@@ -175,14 +175,6 @@ fn clock_skew_secs(headers: &HashMap<String, String>, now: u64) -> Option<i64> {
     Some(now as i64 - server)
 }
 
-/// The clock part of "nemo-policy-problem", or None while the clock is usable. The
-/// server refuses a signed poll more than 60 s ahead of its clock or 300 s behind it
-/// (sealed_login_guard: "sealed credential expired"), so past exactly those limits no
-/// policy can arrive until the clock is fixed -- say so, in minutes. Pure.
-fn clock_problem(skew_secs: i64) -> Option<String> {
-    clock_problem_within(skew_secs, server_clock_tolerance())
-}
-
 /// The server's "Allowed clock difference" (seconds, both ways), pushed in every policy
 /// since server 1.1.19. None from an older server, whose limit was fixed: 60 s ahead /
 /// 300 s behind.
@@ -196,7 +188,11 @@ fn server_clock_tolerance() -> Option<u64> {
         .filter(|s| *s > 0)
 }
 
-/// Pure: `tolerance` from the server (both ways), or None = the old fixed limits.
+/// The clock part of "nemo-policy-problem" ("stale|N" = N min ahead, "future|N" = N min
+/// behind), or None while the clock is inside the limits. Pure: `tolerance` from the
+/// server (both ways), or None = the old fixed limits (60 s ahead / 300 s behind) -- which
+/// is also the window servers up to 1.1.20 apply to the poll's device-key signature,
+/// whatever tolerance they push.
 fn clock_problem_within(skew_secs: i64, tolerance: Option<u64>) -> Option<String> {
     let minutes = |secs: u64| (secs + 59) / 60;
     let (ahead, behind) = match tolerance {
@@ -212,19 +208,66 @@ fn clock_problem_within(skew_secs: i64, tolerance: Option<u64>) -> Option<String
     }
 }
 
-/// Set or clear the clock warning from one poll response (any status: a refused poll
-/// still carries the server's Date). A clock warning left from earlier is cleared once
-/// the clock is right again, whatever else happens to this poll.
-fn note_clock_from_response(headers: &HashMap<String, String>) {
-    match clock_skew_secs(headers, epoch_now()).and_then(clock_problem) {
-        Some(problem) => set_policy_problem(&problem),
-        None => {
-            let current = Config::get_option(OPTION_NEMO_POLICY_PROBLEM);
-            if current.starts_with("stale|") || current.starts_with("future|") {
-                set_policy_problem("");
-            }
-        }
+/// Why the server REFUSED this poll, as the "nemo-policy-problem" code -- or None for a
+/// refusal that is reported as a plain failure (`failed|...`, after a few in a row).
+///
+/// The server's answer decides, the clock only explains it. Until 1.4.28 the clock
+/// (from the response's Date header) was judged FIRST, on every response, against a
+/// fixed 60 s: a never-provisioned PC 2 min fast that the server refused for a missing
+/// device key, or a pending key claim, only ever said "this computer's clock is 2 min
+/// ahead" (field report 2026-11-30). Now:
+/// - "... expired" (sealed credential / device-key signature): the clock IS the reason ->
+///   stale|N / future|N;
+/// - no device key on this machine -> `nokey`; a claim pending / denied -> `claim-pending`
+///   / `claim-denied` (whatever the clock says);
+/// - our device key refused: if this clock is outside the window servers up to 1.1.20
+///   check the key's signature with (60 s ahead / 300 s behind, hard-coded there), that
+///   is the reason -> stale|N / future|N; otherwise -> `key-refused` (replaced or deleted
+///   in the dashboard).
+///
+/// A 200 never comes here: its policy is applied (problem cleared) or refused with its own
+/// code (note_policy_refused). Pure.
+fn refused_poll_problem(
+    status: u16,
+    server_msg: &str,
+    has_device_key: bool,
+    skew_secs: Option<i64>,
+) -> Option<String> {
+    if status != 403 {
+        return None;
     }
+    let lowered = server_msg.to_ascii_lowercase();
+    let minutes = |secs: u64| (secs + 59) / 60;
+    let clock = |skew: i64| -> Option<String> {
+        if skew > 0 {
+            Some(format!("stale|{}", minutes(skew as u64)))
+        } else if skew < 0 {
+            Some(format!("future|{}", minutes(skew.unsigned_abs())))
+        } else {
+            None
+        }
+    };
+    // "sealed credential expired" (the envelope's time stamp), or a server that names an
+    // expired device-key signature the same way.
+    if lowered.contains("expired") {
+        return skew_secs.and_then(clock);
+    }
+    if !has_device_key {
+        return Some("nokey".to_owned());
+    }
+    if lowered.contains("awaiting operator confirmation") {
+        return Some("claim-pending".to_owned());
+    }
+    if lowered.contains("claim was denied") {
+        return Some("claim-denied".to_owned());
+    }
+    if lowered.contains("device key") {
+        if let Some(problem) = skew_secs.and_then(|s| clock_problem_within(s, None)) {
+            return Some(problem);
+        }
+        return Some("key-refused".to_owned());
+    }
+    None
 }
 
 #[derive(Deserialize)]
@@ -918,9 +961,16 @@ fn sync_policy() -> ResultType<()> {
         headers,
     )?;
     let http: HttpResponse = serde_json::from_str(&raw)?;
-    note_clock_from_response(&http.headers);
     if http.status_code != 200 {
         let server_msg = http_error_message(&http.body);
+        // Name the refusal's real reason in the window (refused_poll_problem); the clock
+        // only when it is that reason.
+        let skew = clock_skew_secs(&http.headers, epoch_now());
+        if let Some(problem) =
+            refused_poll_problem(http.status_code, &server_msg, has_device_key, skew)
+        {
+            set_policy_problem(&problem);
+        }
         // Layer 1: the server refuses (403) a poll without a valid, PINNED device
         // signature. Keyed off the status + our own key presence, not the server's
         // wording, so a reworded message cannot silence it; the wording is echoed.
@@ -966,8 +1016,17 @@ fn sync_policy() -> ResultType<()> {
             return Ok(());
         }
         if http.status_code == 403 && lowered.contains("device key") {
-            // We DO hold a device key and the server still refused it: it is not the
-            // one pinned for this id (rotated, re-provisioned, or never pinned).
+            // We DO hold a device key and the server still refused it: either this clock
+            // is outside the window the server checks the key's signature with (servers up
+            // to 1.1.20: 60 s ahead, hard-coded), or the key is not the one pinned for this
+            // id (rotated, re-provisioned, deleted, or never pinned).
+            if let Some(clock) = skew.and_then(|s| clock_problem_within(s, None)) {
+                bail!(
+                    "management server refused this client's device key (HTTP 403: {}) -- this computer's clock is off ({}, server Date header), outside the window the server accepts the key's signature in; fix the clock (automatic date and time)",
+                    server_msg,
+                    clock
+                );
+            }
             bail!(
                 "management server refused this client's device key (HTTP 403: {}). The key on this machine is not the one pinned for id {} — re-pin it in the dashboard's Device keys panel or import the currently pinned key",
                 server_msg,
@@ -1708,13 +1767,44 @@ mod applied_policy_tests {
         assert_eq!(clock_skew_secs(&headers, server + 3900), Some(3900));
         assert_eq!(clock_skew_secs(&headers, server - 30), Some(-30));
         assert_eq!(clock_skew_secs(&HashMap::new(), server), None);
-        // The server refuses a signed poll > 60 s ahead or > 300 s behind its clock.
-        assert_eq!(clock_problem(60), None);
-        assert_eq!(clock_problem(61).as_deref(), Some("stale|2"));
-        assert_eq!(clock_problem(3900).as_deref(), Some("stale|65"));
-        assert_eq!(clock_problem(-300), None);
-        assert_eq!(clock_problem(-301).as_deref(), Some("future|6"));
-        assert_eq!(clock_problem(-3600).as_deref(), Some("future|60"));
+        // The old fixed window: > 60 s ahead or > 300 s behind.
+        assert_eq!(clock_problem_within(60, None), None);
+        assert_eq!(clock_problem_within(61, None).as_deref(), Some("stale|2"));
+        assert_eq!(clock_problem_within(3900, None).as_deref(), Some("stale|65"));
+        assert_eq!(clock_problem_within(-300, None), None);
+        assert_eq!(clock_problem_within(-301, None).as_deref(), Some("future|6"));
+        assert_eq!(clock_problem_within(-3600, None).as_deref(), Some("future|60"));
+    }
+
+    #[test]
+    fn a_refused_poll_names_the_servers_reason_before_the_clock() {
+        let ahead_2min = Some(120);
+        let key_required = "a provisioned device key is required";
+        // Field report 2026-11-30: a PC 2 min fast WITHOUT a device key was told only
+        // "clock 2 min ahead". The missing key is the reason; the clock is not named.
+        assert_eq!(refused_poll_problem(403, key_required, false, ahead_2min).as_deref(), Some("nokey"));
+        // A pending / denied claim is the reason whatever the clock says.
+        let pending = "device key is not bound yet: awaiting operator confirmation";
+        assert_eq!(refused_poll_problem(403, pending, true, ahead_2min).as_deref(), Some("claim-pending"));
+        assert_eq!(refused_poll_problem(403, "your device-key claim was denied", true, Some(-900)).as_deref(), Some("claim-denied"));
+        // Our key refused while this clock is outside the window servers <= 1.1.20 check the
+        // key's signature with (60 s ahead): that IS the reason ("server key only" in the
+        // dashboard, reproduced in the lab with the VM clock +2 min).
+        assert_eq!(refused_poll_problem(403, key_required, true, ahead_2min).as_deref(), Some("stale|2"));
+        assert_eq!(refused_poll_problem(403, key_required, true, Some(-301)).as_deref(), Some("future|6"));
+        // ... and inside it, the key itself was replaced or deleted.
+        assert_eq!(refused_poll_problem(403, key_required, true, Some(30)).as_deref(), Some("key-refused"));
+        assert_eq!(refused_poll_problem(403, key_required, true, None).as_deref(), Some("key-refused"));
+        // The server's clock refusal: the clock is the reason, in either direction.
+        let expired = "sealed credential expired; please retry";
+        assert_eq!(refused_poll_problem(403, expired, false, Some(400)).as_deref(), Some("stale|7"));
+        assert_eq!(refused_poll_problem(403, expired, true, Some(-4000)).as_deref(), Some("future|67"));
+        assert_eq!(refused_poll_problem(403, expired, true, None), None);
+        let sig_expired = "device key signature expired: clock difference";
+        assert_eq!(refused_poll_problem(403, sig_expired, true, Some(150)).as_deref(), Some("stale|3"));
+        // Anything else is a plain failure, reported after a few in a row.
+        assert_eq!(refused_poll_problem(500, key_required, false, ahead_2min), None);
+        assert_eq!(refused_poll_problem(403, "forbidden", true, ahead_2min), None);
     }
 
     #[test]

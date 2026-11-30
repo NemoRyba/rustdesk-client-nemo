@@ -188,6 +188,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Leave empty for the default (1 day). Allowed: 1 to 30 days.", "Leer lassen für den Standard (1 Tag). Erlaubt: 1 bis 30 Tage."),
         ("Automatic updates are not available yet.", "Automatische Updates sind noch nicht verfügbar – der TBF-Update-Server muss erst eingerichtet werden."),
         ("Identifies the exact running build (git commit and date).", "Kennzeichnet den laufenden Build (Git-Commit und Datum)."),
+        ("The installed version and the exact running build (git commit and date).", "Installierte Version und laufender Build (Git-Commit und Datum)."),
         ("to be added", "wird ergänzt"),
         ("Based on the open-source RustDesk project.", "Basiert auf dem Open-Source-Projekt RustDesk."),
         // TODO 18: these three keys were missing from de.rs, so the German UI fell back
@@ -893,6 +894,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("nemo_policy_rollback", "Sie ist älter als eine bereits übernommene (wurde die Uhr des Servers verstellt?)."),
         ("nemo_policy_signature", "Ihre Signatur passt nicht zum Server-Schlüssel dieses Computers (falscher Server oder falsche Einrichtungszeichenfolge?)."),
         ("nemo_policy_failed", "Der Server ist nicht erreichbar oder lehnt diesen Computer ab:"),
+        ("nemo_policy_nokey", "Auf diesem Computer ist kein Geräteschlüssel installiert. Bitte die Einrichtungszeichenfolge oder den Geräteschlüssel von Ihrem Administrator importieren."),
+        ("nemo_policy_claim_pending", "Ihr Administrator hat den Geräteschlüssel dieses Computers noch nicht bestätigt (Freigabe im Dashboard)."),
+        ("nemo_policy_claim_denied", "Ihr Administrator hat den Geräteschlüssel dieses Computers abgelehnt. Bitte eine neue Einrichtungszeichenfolge anfordern."),
+        ("nemo_policy_key_refused", "Der Server akzeptiert den Geräteschlüssel dieses Computers nicht (im Dashboard ersetzt oder gelöscht). Bitte die aktuelle Einrichtungszeichenfolge importieren."),
         ("View all displays", "Alle Bildschirme anzeigen"),
         ("nemo_mode_single_tip", "Einen Bildschirm anzeigen"),
         ("nemo_mode_all_tip", "Alle Bildschirme in diesem Fenster anzeigen"),

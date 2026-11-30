@@ -15,6 +15,7 @@ import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/login.dart'
     show verificationCodeDialog;
 import 'package:flutter_hbb/common/widgets/nemo_import_dialog.dart';
+import 'package:flutter_hbb/common/widgets/nemo_gate.dart' show nemoVersionAndBuild;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
@@ -609,12 +610,8 @@ class _NemoBuildId extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: translate(
-          'Identifies the exact running build (git commit and date).'),
-      child: Text('Build ${bind.mainGetBuildId()}',
-          style: const TextStyle(fontSize: 11, color: Color(0xCC8A94A0))),
-    );
+    return nemoVersionAndBuild(bind.mainGetBuildId(),
+        const TextStyle(fontSize: 11, color: Color(0xCC8A94A0)));
   }
 }
 

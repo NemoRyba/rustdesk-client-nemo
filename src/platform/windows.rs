@@ -1896,6 +1896,20 @@ pub fn run_before_uninstall() -> ResultType<()> {
     run_cmds(get_before_uninstall(true), true, "before_install")
 }
 
+/// TBFDesk: the file a running tray watches for (`tray.rs`): when it appears in the tray's
+/// own install directory, the tray removes its notification-area icon and exits.
+pub const TRAY_QUIT_FLAG: &str = "tray-quit.flag";
+
+/// True when an installer / uninstaller asked this install's trays to close
+/// ([`TRAY_QUIT_FLAG`] next to the running exe).
+pub fn tray_quit_requested() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(TRAY_QUIT_FLAG)))
+        .map(|flag| flag.exists())
+        .unwrap_or(false)
+}
+
 fn get_before_uninstall(kill_self: bool) -> String {
     let app_name = crate::get_app_name();
     let ext = app_name.to_lowercase();
@@ -1904,13 +1918,26 @@ fn get_before_uninstall(kill_self: bool) -> String {
     } else {
         format!(" /FI \"PID ne {}\"", get_current_pid())
     };
+    // TBFDesk (field report 2026-11-30, "tray still running after uninstall"): the
+    // `taskkill /F` below ends every tray process without letting it remove its
+    // notification-area icon, and Windows keeps such an icon until the mouse passes over
+    // it -- after an uninstall (and after every install/update, which runs this too) the
+    // TBFDesk icon stayed in the tray, one more per kill (lab: 5 icons, 1 tray process).
+    // So first ask the trays to close themselves (the flag file, watched every 0.5 s by
+    // tray.rs), give them 3 s, and only then kill whatever is left. The flag goes away
+    // right after the kill, so an install's NEW tray is not told to quit.
+    let dir = get_install_info().1;
+    let flag = format!("{}\\{}", dir.trim_end_matches('\\'), TRAY_QUIT_FLAG);
     format!(
         "
     chcp 65001
     sc stop {app_name}
     sc delete {app_name}
+    if exist \"{dir}\" type nul > \"{flag}\"
+    if exist \"{flag}\" ping -n 4 127.0.0.1 >nul
     taskkill /F /IM {broker_exe}
     taskkill /F /IM {app_name}.exe{filter}
+    if exist \"{flag}\" del /f /q \"{flag}\"
     reg delete HKEY_CLASSES_ROOT\\.{ext} /f
     reg delete HKEY_CLASSES_ROOT\\{ext} /f
     netsh advfirewall firewall delete rule name=\"{app_name} Service\"
@@ -3609,11 +3636,18 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
     // while I cannot find them by `tasklist` or the methods above.
     // There's should be 4 processes running: service, server, tray and main window.
     // But only 2 processes are shown in the tasklist.
+    // TBFDesk: let the trays close themselves (and remove their icons) before the kill,
+    // as in get_before_uninstall -- every auto-update used to leave one more dead TBFDesk
+    // icon in the notification area next to the tray restored below.
+    let tray_flag = format!("{}\\{}", path.trim_end_matches('\\'), TRAY_QUIT_FLAG);
     let cmds = format!(
         "
 chcp 65001
 sc stop {app_name}
+if exist \"{path}\" type nul > \"{tray_flag}\"
+if exist \"{tray_flag}\" ping -n 4 127.0.0.1 >nul
 taskkill /F /IM {app_name}.exe{filter}
+if exist \"{tray_flag}\" del /f /q \"{tray_flag}\"
 {reg_cmd}
 {copy_exe}
 {rename_exe}

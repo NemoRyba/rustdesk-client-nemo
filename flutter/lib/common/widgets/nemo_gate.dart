@@ -135,7 +135,31 @@ class _NemoGateState2 extends State<NemoGate> {
   }
 }
 
-/// Small grey "Build <id>" at the bottom-left of the main window and every gate.
+/// TBFDesk 1.4.28: "Version <x.y.z>" above "Build <commit> <date> <UI>", so the installed
+/// version can be compared at a glance (the Sciter UI shows the same two lines).
+Widget nemoVersionAndBuild(String buildId, TextStyle style) {
+  return Tooltip(
+    message: translate(
+        'The installed version and the exact running build (git commit and date).'),
+    child: FutureBuilder<String>(
+      future: bind.mainGetVersion(),
+      builder: (context, snap) {
+        final version = snap.data ?? '';
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (version.isNotEmpty)
+              Text('${translate('Version')} $version', style: style),
+            Text('Build $buildId', style: style),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+/// Small grey "Version" + "Build <id>" at the bottom-left of the main window and every gate.
 class NemoBuildIdLabel extends StatelessWidget {
   const NemoBuildIdLabel({Key? key}) : super(key: key);
 
@@ -143,11 +167,8 @@ class NemoBuildIdLabel extends StatelessWidget {
   Widget build(BuildContext context) {
     final id = bind.mainGetBuildId();
     if (id.isEmpty) return const SizedBox.shrink();
-    return Tooltip(
-      message: translate('Build'),
-      child: Text('Build $id',
-          style: const TextStyle(fontSize: 10, color: Colors.grey)),
-    );
+    return nemoVersionAndBuild(
+        id, const TextStyle(fontSize: 10, color: Colors.grey));
   }
 }
 
