@@ -2631,7 +2631,8 @@ connect(BuildContext context, String id,
       }
     } catch (_) {}
   }
-  id = id.replaceAll(' ', '');
+  // TBFDesk: all whitespace (tab, no-break space), not only ' ' -- see trimID.
+  id = id.replaceAll(RegExp(r'\s'), '');
   final oldId = id;
   id = await bind.mainHandleRelayId(id: id);
   forceRelay = id != oldId || forceRelay;

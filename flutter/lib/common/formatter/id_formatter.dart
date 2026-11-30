@@ -56,5 +56,9 @@ String formatID(String id) {
 }
 
 String trimID(String id) {
-  return id.replaceAll(' ', '');
+  // TBFDesk: ALL whitespace, not only spaces -- an ID copied from a table or a chat often
+  // carries a tab or a no-break space, and " \t89229104" then went to the server as is
+  // ("ID does not exist", field report 2026-11-30). The Sciter UI strips \s too
+  // (index.tis createNewConnect).
+  return id.replaceAll(RegExp(r'\s'), '');
 }
