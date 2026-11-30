@@ -891,15 +891,30 @@ function open_proxy_dialog() {
             }, 240, get_msgbox_width());
 }
 
-function updateTheme() {
-    var root_element = self;
-    if (handler.get_option("allow-darktheme") == "Y") {
-        // enable dark theme
-        root_element.attributes.toggleClass("darktheme", true);
-    } else {
-        // disable dark theme
-        root_element.attributes.toggleClass("darktheme", false);
+// P22: one theme setting for both UIs -- the per-user local option "theme" as Flutter
+// stores it: "" = follow the system, "light", "dark" ("system" on custom clients).
+// Builds before 1.4.26 kept a machine-wide "allow-darktheme" = Y in Sciter only; a user
+// who had chosen dark there keeps it (carried over once, marker nemo-theme-migrated).
+function nemoThemeSetting() {
+    var t = handler.get_local_option("theme");
+    if (!t && handler.get_option("allow-darktheme") == "Y" && handler.get_local_option("nemo-theme-migrated") != "Y") {
+        handler.set_local_option("theme", "dark");
+        handler.set_local_option("nemo-theme-migrated", "Y");
+        t = handler.get_local_option("theme");
     }
+    if (t == "system") t = "";
+    return t;
+}
+
+function nemoThemeIsDark() {
+    var t = nemoThemeSetting();
+    if (t == "dark") return true;
+    if (t == "light") return false;
+    return handler.nemo_system_prefers_dark();
+}
+
+function updateTheme() {
+    self.attributes.toggleClass("darktheme", nemoThemeIsDark());
 }
 
 class MyIdMenu: Reactor.Component {
@@ -954,7 +969,7 @@ class MyIdMenu: Reactor.Component {
                 {!disable_account && accountLabel ? <li #logout>{translate('Logout')} ({accountLabel})</li> : ""}
                 {!disable_change_id && !disable_settings && handler.is_ok_change_id() && key_confirmed && connect_status > 0 ? <li #change-id>{translate('Change ID')}</li> : ""}
                 <div .separator />
-                <li #allow-darktheme><span>{svg_checkmark}</span>{translate('Dark Theme')}</li>
+                <li #nemo-dark-theme><span>{svg_checkmark}</span>{translate('Dark Theme')}</li>
                 <Languages />
                 {disable_installation ? "" : <li #allow-auto-update><span>{svg_checkmark}</span>{translate('Auto update')}</li>} 
                 <li #about>{translate('About') + " TBFDesk"}</li>
@@ -992,6 +1007,12 @@ class MyIdMenu: Reactor.Component {
                 var enabled = handler.get_option(id) == "Y";
                 el.attributes.toggleClass("selected", enabled);
                 el.attributes.toggleClass("line-through", !enabled);
+            } else if (id == "nemo-dark-theme") {
+                // P22: ticked while the app is dark (also when "Follow system" makes it so)
+                var dark = nemoThemeIsDark();
+                el.attributes.toggleClass("selected", dark);
+                el.attributes.toggleClass("line-through", !dark);
+                is_opt_fixed = handler.is_option_fixed("theme");
             } else if (id == "whitelist") {
                 // whitelist should be clickable even when fixed (to view the content)
                 // The dialog will show readonly textarea and no OK button when fixed
@@ -1087,7 +1108,9 @@ class MyIdMenu: Reactor.Component {
                 check_status();
                 return " ";
             }, msgbox_default_height, get_msgbox_width());
-        } else if (me.id == "allow-darktheme") {
+        } else if (me.id == "nemo-dark-theme") {
+            // switches between dark and light; "Follow system" is in the Settings dialog
+            handler.set_local_option("theme", nemoThemeIsDark() ? "light" : "dark");
             updateTheme();
         } else if (me.id == "about") {
             this.showAbout()
@@ -1657,7 +1680,9 @@ var NEMO_SETTING_TIPS = {
     "direct-server": "Allow connecting straight to this computer by its IP address, without going through the server.",
     "edit-direct-port": "The network port used for direct IP access.",
     "share-rdp": "Share Windows Remote Desktop (RDP) sessions through TBFDesk.",
-    "allow-darktheme": "Use the dark color scheme for the app.",
+    "theme-light": "Always use the light color scheme for the app.",
+    "theme-dark": "Always use the dark color scheme for the app.",
+    "theme-system": "Use the light or dark color scheme your desktop is set to.",
     "allow-sync-clipboard-between-sessions": "Text or images copied in one remote session are also sent to the clipboard of your other connected sessions.",
     "allow-auto-update": "Automatically download and install new versions of the client.",
     "audio": "Choose which microphone or sound the connecting person hears from this computer.",
@@ -1850,7 +1875,12 @@ class NemoSettingsDialog: Reactor.Component {
         // TODO 12: Alias is a friendly display name, not a security control, so it
         // belongs here and not in Security & Network (where direct IP access now is).
         if (!disable_settings && nemo_management_settings) gen.push(this.aRow("nemo-alias", translate('Alias')));
-        gen.push(this.tRow("allow-darktheme", translate('Dark Theme'), handler.get_option("allow-darktheme") == "Y", handler.is_option_fixed("allow-darktheme"), "theme"));
+        // P22: the same three choices and the same key ("theme", per user) as Flutter.
+        var theme_now = nemoThemeSetting();
+        var theme_fixed = handler.is_option_fixed("theme");
+        gen.push(this.tRow("theme-light", translate('Theme') + ": " + translate('Light'), theme_now == "light", theme_fixed, "theme"));
+        gen.push(this.tRow("theme-dark", translate('Theme') + ": " + translate('Dark'), theme_now == "dark", theme_fixed, "theme"));
+        gen.push(this.tRow("theme-system", translate('Theme') + ": " + translate('Follow System'), theme_now == "", theme_fixed, "theme"));
         // Per-user local option (RustDesk_local.toml), like upstream: a clipboard received in
         // one remote session is also offered to this machine's other remote sessions.
         gen.push(this.tRow("allow-sync-clipboard-between-sessions", translate('Sync clipboard between sessions'), handler.get_local_option("allow-sync-clipboard-between-sessions") == "Y", handler.is_option_fixed("allow-sync-clipboard-between-sessions"), "local"));
@@ -1909,6 +1939,9 @@ class NemoSettingsDialog: Reactor.Component {
                 pw.push(this.tRow("tpl-6", translate('One-time Password') + " (6)", tpl == "6", tpl_fixed, "tpl"));
                 pw.push(this.tRow("tpl-8", translate('One-time Password') + " (8)", tpl == "8", tpl_fixed, "tpl"));
                 pw.push(this.tRow("tpl-10", translate('One-time Password') + " (10)", tpl == "10", tpl_fixed, "tpl"));
+                // P28: numeric one-time password (digits only), as in Flutter desktop and Android.
+                var numotp_fixed = handler.is_option_fixed('allow-numeric-one-time-password') || pw_disabled;
+                pw.push(this.tRow("allow-numeric-one-time-password", translate('Numeric one-time password'), handler.get_option('allow-numeric-one-time-password') == "Y", numotp_fixed, "numotp"));
             }
             pw.push(this.tRow("tfa", translate('enable-2fa-title'), handler.has_valid_2fa(), false, "tfa"));
         }
@@ -1966,7 +1999,7 @@ class NemoSettingsDialog: Reactor.Component {
             service_stopped = handler.get_option("stop-service") == "Y";
             if (app) app.update();
         } else if (kind == "theme") {
-            handler.set_option("allow-darktheme", handler.get_option("allow-darktheme") == "Y" ? default_option_no : "Y");
+            handler.set_local_option("theme", id == "theme-light" ? "light" : (id == "theme-dark" ? "dark" : ""));
             updateTheme();
         } else if (kind == "local") {
             // Per-user Y/N option in RustDesk_local.toml. set_local_option already
@@ -1995,6 +2028,11 @@ class NemoSettingsDialog: Reactor.Component {
             // desktop rotates from its poll, server_model.dart, which skips the first change
             // away from an unset length -- logged parity gap.)
             if (tpl_new != tpl_old) handler.update_temporary_password();
+            if (passwordArea) passwordArea.update();
+        } else if (kind == "numotp") {
+            handler.set_option(id, handler.get_option(id) == "Y" ? default_option_no : "Y");
+            // Takes effect at once, like a new length (Flutter does the same since 1.4.26).
+            handler.update_temporary_password();
             if (passwordArea) passwordArea.update();
         } else if (kind == "tfa") {
             nemoToggle2fa();
@@ -2504,8 +2542,10 @@ function nemoCopyToClipboard(text, what) {
 }
 
 function nemoOtpHidden() {
-    // also when the policy disables local passwords: a one-time password that cannot work is not shown or copied
-    return handler.get_option('approve-mode') == 'click' || handler.get_option('verification-method') == 'use-permanent-password' || nemoLocalPasswordDisabled();
+    // also when the policy disables local passwords: a one-time password that cannot work is not shown or copied.
+    // P30: and while the service is stopped -- nobody can connect, and the next server process
+    // starts with a new one-time password (Flutter shows "-" too, server_model.dart).
+    return handler.get_option('stop-service') == 'Y' || handler.get_option('approve-mode') == 'click' || handler.get_option('verification-method') == 'use-permanent-password' || nemoLocalPasswordDisabled();
 }
 
 // Copies the one-time password as it is now, and shows that same value in the field.
@@ -2817,7 +2857,7 @@ class PasswordArea: Reactor.Component {
     }
 }
 
-var password_cache = ["","","",""];
+var password_cache = ["","","","",""];
 function updatePasswordArea() {
     self.timer(1s, function() {
         var temporary_password = handler.temporary_password();
@@ -2839,6 +2879,12 @@ function updatePasswordArea() {
         }
         if (password_cache[3] != approve_mode) {
             password_cache[3] = approve_mode;
+            update = true;
+        }
+        // P30: the field shows "-" while the service is stopped (nemoOtpHidden).
+        var stop_service = handler.get_option('stop-service');
+        if (password_cache[4] != stop_service) {
+            password_cache[4] = stop_service;
             update = true;
         }
         if (update && passwordArea) passwordArea.update();

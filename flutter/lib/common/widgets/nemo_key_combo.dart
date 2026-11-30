@@ -216,25 +216,42 @@ class NemoCombo {
   }
 }
 
-List<NemoCombo> _loadRecent() {
+// P26: the recent list is stored per PEER -- peer option nemo-key-combo-recent, entries
+// joined with ';', newest first, at most 8 -- the same store and format as the Sciter
+// dialog (src/ui/header.tis). Per peer is also safe in Sciter, where every session is its
+// own process. Builds before 1.4.26 kept one global JSON list in the local config here;
+// a peer without a list of its own starts from it.
+List<NemoCombo> _decodeAll(Iterable<String> items) =>
+    items.map(NemoCombo.decode).whereType<NemoCombo>().toList();
+
+Future<List<NemoCombo>> _loadRecent(SessionID? sessionId) async {
   try {
-    final raw = bind.mainGetLocalOption(key: _kRecentOption);
-    if (raw.isEmpty) return [];
-    return (jsonDecode(raw) as List)
-        .map((e) => NemoCombo.decode(e.toString()))
-        .whereType<NemoCombo>()
-        .toList();
+    if (sessionId != null) {
+      final raw =
+          await bind.sessionGetOption(sessionId: sessionId, arg: _kRecentOption) ??
+              '';
+      if (raw.isNotEmpty) {
+        return _decodeAll(raw.split(';').where((e) => e.isNotEmpty));
+      }
+    }
+    final legacy = bind.mainGetLocalOption(key: _kRecentOption);
+    if (legacy.isEmpty) return [];
+    return _decodeAll((jsonDecode(legacy) as List).map((e) => e.toString()));
   } catch (_) {
     return [];
   }
 }
 
-void _remember(NemoCombo c) {
-  final list = _loadRecent().where((e) => e.encode() != c.encode()).toList();
+Future<void> _remember(SessionID? sessionId, NemoCombo c) async {
+  if (sessionId == null) return;
+  final list = (await _loadRecent(sessionId))
+      .where((e) => e.encode() != c.encode())
+      .toList();
   list.insert(0, c);
-  bind.mainSetLocalOption(
-      key: _kRecentOption,
-      value: jsonEncode(list.take(_kMaxRecent).map((e) => e.encode()).toList()));
+  await bind.sessionPeerOption(
+      sessionId: sessionId,
+      name: _kRecentOption,
+      value: list.take(_kMaxRecent).map((e) => e.encode()).join(';'));
 }
 
 /// The picker. Exactly one of [sessionId] (remote desktop session) or [terminal]
@@ -242,8 +259,10 @@ void _remember(NemoCombo c) {
 Future<void> showNemoKeyComboDialog(
     {SessionID? sessionId, TerminalModel? terminal}) async {
   final isTerminal = terminal != null;
+  // The peer's own session (a console session has one too) holds its recent list.
+  final SessionID? peerSession = sessionId ?? terminal?.parent.sessionId;
   var combo = NemoCombo(vk: 'VK_DELETE');
-  var recent = _loadRecent();
+  var recent = await _loadRecent(peerSession);
   String? error;
 
   bool send(NemoCombo c) {
@@ -254,7 +273,7 @@ Future<void> showNemoKeyComboDialog(
     } else if (sessionId != null) {
       c.sendToSession(sessionId);
     }
-    _remember(c);
+    _remember(peerSession, c);
     return true;
   }
 

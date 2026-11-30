@@ -296,7 +296,11 @@ function msgbox(type, title, content, link="", callback=null, height=180, width=
               else msgbox("connecting", "Connecting...", "Logging in...");
             }
         };
-    } else if (type.indexOf("custom") < 0 && !is_port_forward && !callback) {
+    } else if (type.indexOf("custom") < 0 && type.indexOf("hasclose") < 0 && !is_port_forward && !callback) {
+        // TBFDesk (P32): a "...hasclose" box from the controlled side (virtual display
+        // error, "show my cursor" not supported) is information only -- its Close closes
+        // the box and the session goes on, as in Flutter. Every other non-custom box
+        // (errors, connection failures) still closes the session window.
         callback = function() { view.close(); }
     } else if (type == 'wait-remote-accept-nook') {
         callback = function (res) {

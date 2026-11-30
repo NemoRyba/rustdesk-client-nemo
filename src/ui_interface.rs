@@ -1798,6 +1798,46 @@ pub fn verify2fa(code: String) -> bool {
     res
 }
 
+/// TBFDesk (P22): does the desktop ask apps for a dark colour scheme? The Sciter UI uses it
+/// for the "Follow system" theme; Flutter gets the same answer from its platform layer.
+/// Windows: the per-user "Apps" mode. Linux: GNOME's color-scheme (Ubuntu), else a dark
+/// GTK theme name. Anything unreadable counts as light, the app's default.
+pub fn nemo_system_prefers_dark() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+        return RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+            .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+            .map_or(false, |light| light == 0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let gsettings = |key: &str| -> Option<String> {
+            std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", key])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+        };
+        if let Some(scheme) = gsettings("color-scheme") {
+            if scheme.contains("prefer-dark") {
+                return true;
+            }
+            if scheme.contains("prefer-light") {
+                return false;
+            }
+        }
+        if std::env::var("GTK_THEME").map_or(false, |t| t.to_lowercase().contains("dark")) {
+            return true;
+        }
+        return gsettings("gtk-theme").map_or(false, |t| t.contains("dark"));
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 pub fn has_valid_bot() -> bool {
     crate::auth_2fa::TelegramBot::get().map_or(false, |bot| bot.is_some())
 }
@@ -1889,8 +1929,9 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 // keep the reason with it: an entry here is a secret whose value the GUI has no
 // legitimate use for. `nemo-device-key` is the Layer 1 private key; the import dialog
 // writes it and `nemo_device_key_present()` reports whether one exists, which is all
-// the interface needs.
-pub const NEMO_SCRIPT_SECRET_OPTIONS: &[&str] = &["nemo-device-key"];
+// the interface needs. `bot` holds the Telegram 2FA bot token (encrypted) and chat id;
+// no Sciter script uses it, and the bot is switched off (auth_2fa::TELEGRAM_BOT_ENABLED).
+pub const NEMO_SCRIPT_SECRET_OPTIONS: &[&str] = &["nemo-device-key", "bot"];
 
 /// Server/security STATE the policy client maintains between polls. Unlike the
 /// secrets above, script CAN read these (they are not filtered by get_option/

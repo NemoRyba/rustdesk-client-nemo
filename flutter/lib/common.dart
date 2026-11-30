@@ -580,7 +580,19 @@ class MyTheme {
   );
 
   static ThemeMode getThemeModePreference() {
-    return themeModeFromString(bind.mainGetLocalOption(key: kCommConfKeyTheme));
+    var theme = bind.mainGetLocalOption(key: kCommConfKeyTheme);
+    // TBFDesk (P22): both UIs use this per-user "theme" key. Sciter builds before 1.4.26
+    // kept a machine-wide "allow-darktheme" = Y instead; a user who chose dark there
+    // keeps it, carried over once (the Sciter UI does the same, nemoThemeSetting).
+    if (theme.isEmpty &&
+        !isWeb &&
+        bind.mainGetOptionSync(key: 'allow-darktheme') == 'Y' &&
+        bind.mainGetLocalOption(key: 'nemo-theme-migrated') != 'Y') {
+      bind.mainSetLocalOption(key: kCommConfKeyTheme, value: 'dark');
+      bind.mainSetLocalOption(key: 'nemo-theme-migrated', value: 'Y');
+      theme = 'dark';
+    }
+    return themeModeFromString(theme);
   }
 
   static Future<void> changeDarkMode(ThemeMode mode) async {

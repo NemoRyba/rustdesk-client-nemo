@@ -483,7 +483,11 @@ class _GeneralState extends State<_General> {
               serviceBtnEnabled.value = true;
             });
           }();
-        }, enabled: serviceBtnEnabled.value, tip: _nemoTip('stop-service'))
+        },
+            // TBFDesk (P25): greyed when the policy fixes the service state, like
+            // the Sciter settings row (the Rust setter would drop the click anyway).
+            enabled: serviceBtnEnabled.value && !isOptionFixed(kOptionStopService),
+            tip: _nemoTip('stop-service'))
       ]);
     });
   }
@@ -1082,7 +1086,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       ).marginOnly(left: 30);
 
       return Column(
-        children: [tfa, bot, trust],
+        children: [tfa, if (kNemoTelegramBotEnabled) bot, trust],
       );
     }
 

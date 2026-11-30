@@ -614,7 +614,11 @@ class _ImagePaintState extends State<ImagePaint> {
 
   MouseCursor _buildCustomCursor(BuildContext context, double scale) {
     final cursor = Provider.of<CursorModel>(context);
-    final cache = cursor.cache ?? preDefaultCursor.cache;
+    // TBFDesk (P33): until the remote has sent its pointer shape (a remote whose
+    // pointer is hidden, e.g. at its lock screen, may send none), show the normal
+    // arrow like the Sciter UI does -- not the blue placeholder dot.
+    final cache = cursor.cache;
+    if (cache == null) return SystemMouseCursors.basic;
     return buildCursorOfCache(cursor, scale, cache);
   }
 

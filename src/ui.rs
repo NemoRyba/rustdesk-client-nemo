@@ -1118,6 +1118,11 @@ impl UI {
         crate::ui_interface::is_option_fixed(&key)
     }
 
+    // P22: for the "Follow system" theme (Flutter asks its own platform layer).
+    fn nemo_system_prefers_dark(&self) -> bool {
+        crate::ui_interface::nemo_system_prefers_dark()
+    }
+
     fn get_builtin_option(&self, key: String) -> String {
         crate::ui_interface::get_builtin_option(&key)
     }
@@ -1269,6 +1274,7 @@ impl sciter::EventHandler for UI {
         fn nemo_cert_info_result();
         fn nemo_save_text_file(String, String);
         fn is_option_fixed(String);
+        fn nemo_system_prefers_dark();
         fn get_builtin_option(String);
         fn is_remote_modify_enabled_by_control_permissions();
     }

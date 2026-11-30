@@ -300,7 +300,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
           }
         },
       ),
-      if (enable2fa)
+      if (enable2fa && kNemoTelegramBotEnabled)
         SettingsTile.switchTile(
           title: Text(translate('Telegram bot')),
           initialValue: bind.mainHasValidBotSync(),

@@ -961,7 +961,11 @@ class _ImagePaintState extends State<ImagePaint> {
 
   MouseCursor _buildCustomCursor(BuildContext context, double scale) {
     final cursor = Provider.of<CursorModel>(context);
-    final cache = cursor.cache ?? preDefaultCursor.cache;
+    // TBFDesk (P33): until the remote has sent its pointer shape (a remote whose
+    // pointer is hidden, e.g. at its lock screen, may send none), show the normal
+    // arrow like the Sciter UI does -- not the blue placeholder dot.
+    final cache = cursor.cache;
+    if (cache == null) return SystemMouseCursors.basic;
     return buildCursorOfCache(cursor, scale, cache);
   }
 
@@ -1077,14 +1081,11 @@ class CursorPaint extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = Provider.of<CursorModel>(context);
     final c = Provider.of<CanvasModel>(context);
+    // TBFDesk (P33): no pointer shape from the remote yet -> draw no remote
+    // cursor, like the Sciter UI (not the blue placeholder dot).
+    if (m.image == null) return Container();
     double hotx = m.hotx;
     double hoty = m.hoty;
-    if (m.image == null) {
-      if (preDefaultCursor.image != null) {
-        hotx = preDefaultCursor.image!.width / 2;
-        hoty = preDefaultCursor.image!.height / 2;
-      }
-    }
 
     // TBFDesk: exact "span" (R4): draw the remote cursor in the tile of the
     // display it is on, scaled like that tile when the cursor is zoomed.
@@ -1102,7 +1103,7 @@ class CursorPaint extends StatelessWidget {
             t.rect.top - CanvasModel.topToEdge + (ry - t.remote.top) * fit;
         return CustomPaint(
           painter: ImagePainter(
-            image: m.image ?? preDefaultCursor.image,
+            image: m.image,
             x: px / scale - hotx,
             y: py / scale - hoty,
             scale: scale,
@@ -1146,7 +1147,7 @@ class CursorPaint extends StatelessWidget {
 
     return CustomPaint(
       painter: ImagePainter(
-        image: m.image ?? preDefaultCursor.image,
+        image: m.image,
         x: x,
         y: y,
         scale: scale,

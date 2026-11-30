@@ -181,6 +181,11 @@ const String kOptionAllowAutoUpdate = "allow-auto-update";
 const String kOptionAllowLinuxHeadless = "allow-linux-headless";
 const String kOptionAllowRemoveWallpaper = "allow-remove-wallpaper";
 const String kOptionStopService = "stop-service";
+
+/// TBFDesk: the Telegram 2FA bot is switched off (operator decision 2026-11-30; it sends
+/// 2FA codes to api.telegram.org). Mirrors `TELEGRAM_BOT_ENABLED` in src/auth_2fa.rs,
+/// which also refuses it in Rust -- flip both to bring it back.
+const bool kNemoTelegramBotEnabled = false;
 const String kOptionDirectxCapture = "enable-directx-capture";
 const String kOptionAllowRemoteCmModification = "allow-remote-cm-modification";
 const String kOptionEnableUdpPunch = "enable-udp-punch";

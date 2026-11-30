@@ -131,6 +131,10 @@ class ServerModel with ChangeNotifier {
   switchAllowNumericOneTimePassword() async {
     await mainSetBoolOption(
         kOptionAllowNumericOneTimePassword, !_allowNumericOneTimePassword);
+    // TBFDesk (P28): the change takes effect at once -- a new one-time password in the
+    // chosen form -- like the Sciter settings row (before, the old form stayed until the
+    // next rotation).
+    await bind.mainUpdateTemporaryPassword();
   }
 
   TextEditingController get serverId => _serverId;

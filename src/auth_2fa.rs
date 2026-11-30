@@ -111,6 +111,14 @@ pub fn get_2fa(raw: Option<String>) -> Option<TOTP> {
         .unwrap_or_default()
 }
 
+/// TBFDesk: the Telegram 2FA bot sends every 2FA login's code, this device's ID and the
+/// connecting IP address to api.telegram.org, a public third-party service. Switched off
+/// (operator decision 2026-11-30): while this is false no bot is loaded (so no login sends
+/// anything to Telegram, even if an older build stored one), none can be set up, and both
+/// UIs hide the setting (Flutter: `kNemoTelegramBotEnabled` in flutter/lib/consts.dart;
+/// Sciter never had it).
+pub const TELEGRAM_BOT_ENABLED: bool = false;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelegramBot {
     #[serde(skip)]
@@ -140,6 +148,9 @@ impl TelegramBot {
     }
 
     pub fn get() -> ResultType<Option<TelegramBot>> {
+        if !TELEGRAM_BOT_ENABLED {
+            return Ok(None);
+        }
         let data = Config::get_option("bot");
         if data.is_empty() {
             return Ok(None);
@@ -163,6 +174,9 @@ pub async fn send_2fa_code_to_telegram(text: &str, bot: TelegramBot) -> ResultTy
 }
 
 pub fn get_chatid_telegram(bot_token: &str) -> ResultType<Option<String>> {
+    if !TELEGRAM_BOT_ENABLED {
+        bail!("The Telegram bot is disabled in TBFDesk");
+    }
     let url = format!("https://api.telegram.org/bot{}/getUpdates", bot_token);
     // because caller is in tokio runtime, so we must call post_request_sync in new thread.
     let handle = std::thread::spawn(move || crate::post_request_sync(url, "".to_owned(), ""));
