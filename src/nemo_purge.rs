@@ -141,7 +141,7 @@ pub fn decide_windows(args: &[String]) -> bool {
             if interactive_windows() {
                 ask_purge_windows()
             } else {
-                log::info!("uninstall: no interactive desktop, the configuration is kept (use --purge-config to delete it)");
+                hbb_common::log::info!("uninstall: no interactive desktop, the configuration is kept (use --purge-config to delete it)");
                 false
             }
         }
