@@ -61,21 +61,20 @@
 * Do not make formatting-only changes.
 * Keep naming/style consistent with nearby code.
 
-## TBFDesk: both UIs ship (parity rule)
+## TBFDesk: Flutter is the only shipped UI (Sciter retired 2026-11-30)
 
-This fork ships the **Sciter** UI (`src/ui/`, `src/ui.rs`, `src/ui/remote.rs`) and the
-**Flutter** UI (`flutter/`, `src/flutter_ffi.rs`, `src/flutter.rs`) in parallel; machines
-switch from one to the other one by one. Until Sciter is retired:
+From **1.4.28** releases contain only the **Flutter** UI (`flutter/`, `src/flutter_ffi.rs`,
+`src/flutter.rs`). The **Sciter** UI (`src/ui/`, `src/ui.rs`, `src/ui/remote.rs`) is frozen: no
+new features and no Sciter release builds; it stays in the tree as the reference for behaviour
+TBFDesk built there first. Machines still on Sciter 1.4.27 are switched by hand (the Flutter
+package keeps ID, keys and settings); the Sciter update channel gets no new versions.
 
-* Every user-visible change, feature or fix goes into **both** UIs in the same branch —
-  Flutter desktop and, where it applies, Flutter mobile (Android). A Sciter-only or
-  Flutter-only change is incomplete.
-* Every menu entry, input field and setting must exist in both and do the same thing
-  (same option key and value, same locked/managed greying, same validation). The element
-  checklist is `FLUTTER-PARITY-ELEMENTS.md` in the superproject; the `parity` test stage
-  fails when a Sciter element has no Flutter line.
-* Record the change as a row in the superproject's `FLUTTER-PORT.md` §5 and test it in
-  both UIs — including the multi-display modes (single / all / span / windows) on two
-  monitors: multi-monitor is the normal case for TBFDesk users.
-* FFI: `src/flutter_ffi.rs` functions are thin wrappers over the same Rust function the
-  Sciter binding calls — no logic in the FFI layer, no Rust logic re-implemented in Dart.
+* Every user-visible change, feature or fix goes into Flutter desktop and, where it applies,
+  Flutter mobile (Android).
+* Behaviour TBFDesk added in Sciter must exist in Flutter and do the same thing (same option
+  key and value, same locked/managed greying, same validation, same wording, live policy
+  update, multi-display modes). Open differences: superproject `PARITY-GAPS.md` (S→F).
+* Test in the multi-display modes (single / all / span / windows) on two monitors:
+  multi-monitor is the normal case for TBFDesk users.
+* FFI: `src/flutter_ffi.rs` functions are thin wrappers over shared Rust (`ui_interface.rs`,
+  `ui_session_interface.rs`, …) — no logic in the FFI layer, no Rust logic re-implemented in Dart.

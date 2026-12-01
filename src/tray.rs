@@ -131,6 +131,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
     });
     #[cfg(windows)]
     let mut last_click = std::time::Instant::now();
+    // TBFDesk: an installer / uninstaller / update asks the tray to close itself first
+    // (platform::windows::TRAY_QUIT_FLAG) so the notification-area icon is removed --
+    // a `taskkill /F` left it behind until the mouse passed over it.
+    #[cfg(windows)]
+    let mut last_quit_check = std::time::Instant::now();
     #[cfg(target_os = "macos")]
     {
         use tao::platform::macos::EventLoopExtMacOS;
@@ -216,6 +221,19 @@ fn make_tray() -> hbb_common::ResultType<()> {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        #[cfg(windows)]
+        if last_quit_check.elapsed() >= std::time::Duration::from_millis(500) {
+            last_quit_check = std::time::Instant::now();
+            if crate::platform::windows::tray_quit_requested() {
+                log::info!("Tray: an install/uninstall/update asked it to close; removing the icon");
+                // Drop the icon now (Shell_NotifyIcon NIM_DELETE) instead of relying on
+                // drop order at process exit.
+                _tray_icon.lock().unwrap().take();
+                *control_flow = ControlFlow::Exit;
+                return;
             }
         }
 

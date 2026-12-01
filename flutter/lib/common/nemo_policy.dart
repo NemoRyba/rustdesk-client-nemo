@@ -30,6 +30,20 @@ String nemoPolicyProblemText(String raw) {
     case 'signature':
       why = translate('nemo_policy_signature');
       break;
+    // 1.4.28: why the server refused the poll, named before the clock
+    // (nemo_management_client::refused_poll_problem).
+    case 'nokey':
+      why = translate('nemo_policy_nokey');
+      break;
+    case 'claim-pending':
+      why = translate('nemo_policy_claim_pending');
+      break;
+    case 'claim-denied':
+      why = translate('nemo_policy_claim_denied');
+      break;
+    case 'key-refused':
+      why = translate('nemo_policy_key_refused');
+      break;
     case 'failed':
       why = '${translate('nemo_policy_failed')} $detail';
       break;
