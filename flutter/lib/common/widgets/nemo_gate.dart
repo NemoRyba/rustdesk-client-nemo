@@ -101,6 +101,10 @@ class _NemoGateState2 extends State<NemoGate> {
   // nemoSealedLogin stores the token, and that must not be undone.
   void _dropStaleLogin() {
     if (!mounted) return;
+    if (nemoSignInInFlight) {
+      _staleLoginSeen = false;
+      return;
+    }
     final stale = gFFI.userModel.isLogin &&
         bind.mainGetLocalOption(key: 'access_token').isEmpty;
     if (!stale) {
@@ -194,7 +198,7 @@ class _NemoGateState2 extends State<NemoGate> {
 }
 
 /// TBFDesk 1.4.28: "Version <x.y.z>" above "Build <commit> <date> <UI>", so the installed
-/// version can be compared at a glance (the Sciter UI shows the same two lines).
+/// version can be compared at a glance. (The retired Sciter UI showed only "Build <id>".)
 Widget nemoVersionAndBuild(String buildId, TextStyle style) {
   return Tooltip(
     message: translate(

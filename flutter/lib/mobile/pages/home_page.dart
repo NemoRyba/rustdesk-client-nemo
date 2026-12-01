@@ -6,6 +6,7 @@ import 'package:get/get.dart';
 import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
 import '../../common/widgets/nemo_gate.dart';
+import '../../consts.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
 import 'connection_page.dart';
@@ -49,6 +50,14 @@ class HomePageState extends State<HomePage> {
     if (isAndroid) {
       WidgetsBinding.instance
           .addPostFrameCallback((_) => nemoEnsureLocalNetworkAccess());
+    }
+    // TBFDesk 1.4.28: the 'Privacy mode' default for new sessions is gone from
+    // Settings (Sciter offers privacy mode nowhere), so a default ticked before could
+    // no longer be unticked -- clear it once, as desktop_home_page.dart does (G35).
+    if (bind.mainGetUserDefaultOption(key: kOptionPrivacyMode) == 'Y' &&
+        isOptionFixed(kOptionPrivacyMode) != true) {
+      bind.mainSetUserDefaultOption(
+          key: kOptionPrivacyMode, value: defaultOptionNo);
     }
   }
 
@@ -220,6 +229,7 @@ class WebHomePage extends StatelessWidget {
     bool isFileTransfer = false;
     bool isViewCamera = false;
     bool isTerminal = false;
+    bool isTerminalAdmin = false;
     String? id;
     String? password;
     for (int i = 0; i < args.length; i++) {
@@ -245,7 +255,9 @@ class WebHomePage extends StatelessWidget {
           i++;
           break;
         case '--terminal-admin':
-          setEnvTerminalAdmin();
+          // TBFDesk 1.4.28: connect() sets IS_TERMINAL_ADMIN only once the policy
+          // checks passed; set here, a refusal left it for the next terminal (G27).
+          isTerminalAdmin = true;
           isTerminal = true;
           id = args[i + 1];
           i++;
@@ -263,6 +275,7 @@ class WebHomePage extends StatelessWidget {
         isFileTransfer: isFileTransfer, 
         isViewCamera: isViewCamera, 
         isTerminal: isTerminal,
+        isTerminalAdmin: isTerminalAdmin,
         password: password);
     }
   }

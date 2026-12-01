@@ -8,6 +8,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -760,10 +761,15 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   }
 
   final privacyModeState = PrivacyModeState.find(id);
+  // TBFDesk 1.4.28: the display chips are inline unless show_monitors_toolbar
+  // is 'N' (nemoShowMonitorsToolbar). In a session window with the
+  // display-mode menu (NemoDisplayMode exists) the checkbox lives in that
+  // menu instead; display windows keep it here, as upstream does.
   if (pi.isSupportMultiDisplay &&
       (privacyModeState.isEmpty || allowDisplaySwitchInPrivacyMode(pi)) &&
       pi.displaysCount.value > 1 &&
-      bind.mainGetUserDefaultOption(key: kKeyShowMonitorsToolbar) == 'Y') {
+      nemoShowMonitorsToolbar() &&
+      NemoDisplayMode.find(ffi) == null) {
     final value =
         bind.sessionGetDisplaysAsIndividualWindows(sessionId: ffi.sessionId) ==
             'Y';

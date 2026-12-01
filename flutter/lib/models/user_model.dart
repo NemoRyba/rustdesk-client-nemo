@@ -50,6 +50,10 @@ class UserModel {
   void refreshCurrentUser() async {
     if (bind.isDisableAccount()) return;
     networkError.value = '';
+    // TBFDesk 1.4.28: Sciter refreshCurrentUser sets abLoading=true before
+    // /api/currentUser (index.tis): progress only, not the book listed before (G24).
+    // The pull in finally (updateOtherModels) sets the flag again or records an error.
+    if (kNemoTbfAb) gFFI.abModel.nemoAnswered.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
     if (token == '') {
       await updateOtherModels();
@@ -132,6 +136,8 @@ class UserModel {
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     // TBFDesk: the signed-out user's session authorization.
     await bind.mainSetLocalOption(key: 'nemo-user-control-ticket', value: '');
+    // TBFDesk 1.4.28: the signed-out user's policy line (nemo_policy.dart nemoAppliedPolicy).
+    await bind.mainSetLocalOption(key: 'nemo-user-policy-user', value: '');
     if (resetOther) {
       await gFFI.abModel.reset();
       await gFFI.groupModel.reset();

@@ -100,6 +100,13 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
         tabController.clear();
       } else if (call.method == kWindowActionRebuild) {
         reloadCurrentWindow();
+      } else if (call.method == kWindowEventGetRemoteList) {
+        // TBFDesk 1.4.28: lets connectMainDesktop say "Already connected" (Sciter
+        // new_remote "already-open", index.tis createNewConnect) (G8).
+        return tabController.state.value.tabs
+            .map((e) => e.key)
+            .toList()
+            .join(',');
       }
     });
     Future.delayed(Duration.zero, () {

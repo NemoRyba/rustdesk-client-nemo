@@ -572,6 +572,9 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
             page.tabWindowId == opener &&
             page.display != null &&
             displays.contains(page.display)) {
+          // TBFDesk 1.4.28: closed by the opener, not by the user: its
+          // dispose must not report back (RemotePage.nemoMarkClosedByOpener).
+          page.nemoMarkClosedByOpener();
           tabController.remove(i);
         }
       }

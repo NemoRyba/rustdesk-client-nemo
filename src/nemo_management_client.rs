@@ -35,6 +35,13 @@ const OPTION_NEMO_REQUIRE_SECURE_RENDEZVOUS: &str = "nemo-require-secure-rendezv
 // upstream updater has no way in. "" (the default) = no updater at all.
 const OPTION_NEMO_AUTO_UPDATE: &str = "nemo-auto-update";
 const OPTION_NEMO_UPDATE_VERSION: &str = "nemo-update-version";
+// TBFDesk 1.4.28: which policy the server applied (server 1.1.21+), shown next to the
+// registration status. Source: device | device-inline | global (nobody signed in),
+// user | default | user-inline | admin | global (a signed-in user). Name: the named
+// policy's name, ABSENT when there is none. Informational, like "nemo-logged-in-user".
+const OPTION_NEMO_POLICY_SOURCE: &str = "nemo-policy-source";
+const OPTION_NEMO_POLICY_NAME: &str = "nemo-policy-name";
+const OPTION_NEMO_LOGGED_IN_USER: &str = "nemo-logged-in-user";
 const MANAGED_SECRET_PLACEHOLDER: &str = "<managed-secret>";
 const NEMO_MANAGEMENT_SETTINGS: &[&str] = &[
     OPTION_NEMO_MANAGEMENT_ENABLED,
@@ -55,7 +62,12 @@ const NEMO_MANAGEMENT_SETTINGS: &[&str] = &[
     // (otherwise the full UI flashes for ~10s before the gate appears), so
     // apply_policy() persists it explicitly to CONFIG2.options via set_option --
     // which only works while the key is absent from OVERWRITE_SETTINGS.
-    "nemo-logged-in-user",
+    OPTION_NEMO_LOGGED_IN_USER,
+    // TBFDesk 1.4.28: the applied policy's source and name. Unlisted, option_scope()
+    // would drop them. Like the user above they live only in the policy maps, so a
+    // policy that stops sending one clears it (clear_policy_maps).
+    OPTION_NEMO_POLICY_SOURCE,
+    OPTION_NEMO_POLICY_NAME,
     // S-B item 5: SHA-256 fingerprint to pin the nemo-api TLS cert to. Managed so a
     // whole fleet can be pinned centrally; persisted durably by apply_policy (like
     // api-server) so it is available at the very first request before any poll.
@@ -593,6 +605,11 @@ fn is_policy_only_key(key: &str) -> bool {
     key == OPTION_NEMO_OUTBOUND_ENABLED
         || key == OPTION_NEMO_OUTBOUND_TARGETS
         || key == OPTION_NEMO_CLOCK_TOLERANCE
+        // TBFDesk 1.4.28: what the window shows as the applied policy. A stored copy
+        // would outlive a policy that no longer sends the key (a stale name or user).
+        || key == OPTION_NEMO_POLICY_SOURCE
+        || key == OPTION_NEMO_POLICY_NAME
+        || key == OPTION_NEMO_LOGGED_IN_USER
         || crate::nemo_control::NEMO_CONTROL_SETTINGS.contains(&key)
 }
 
@@ -855,6 +872,32 @@ fn http_error_message(body: &str) -> String {
         .ok()
         .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
         .unwrap_or_else(|| body.chars().take(200).collect())
+}
+
+/// TBFDesk 1.4.28: the policy line THIS OS user's poll applied, in the per-OS-user
+/// LocalConfig (read in-process by the Flutter window, nemo_policy.dart). The window's
+/// option map mirrors the SERVICE's options, and the Windows SYSTEM --server (Linux: a
+/// --server whose token is cached from its own start) polls without this user's token
+/// -- the same reason as nemo_control::LOCAL_USER_TICKET.
+const LOCAL_USER_POLICY_SOURCE: &str = "nemo-user-policy-source";
+const LOCAL_USER_POLICY_NAME: &str = "nemo-user-policy-name";
+const LOCAL_USER_POLICY_USER: &str = "nemo-user-policy-user";
+
+/// "" for all three when the poll carried no user or the sign-in is dropped. Never from
+/// the --server: its in-memory LocalConfig is not this window's.
+fn remember_user_policy(source: &str, name: &str, user: &str) {
+    if crate::common::is_server() {
+        return;
+    }
+    for (key, value) in [
+        (LOCAL_USER_POLICY_SOURCE, source),
+        (LOCAL_USER_POLICY_NAME, name),
+        (LOCAL_USER_POLICY_USER, user),
+    ] {
+        if LocalConfig::get_option(key) != value {
+            LocalConfig::set_option(key.to_owned(), value.to_owned());
+        }
+    }
 }
 
 fn sync_policy() -> ResultType<()> {
@@ -1131,6 +1174,25 @@ fn sync_policy() -> ResultType<()> {
         .get(OPTION_NEMO_UPDATE_VERSION)
         .cloned()
         .unwrap_or_default();
+    // TBFDesk 1.4.28: the policy line this poll applies, for remember_user_policy.
+    let shown_source = payload
+        .policy
+        .options
+        .get(OPTION_NEMO_POLICY_SOURCE)
+        .cloned()
+        .unwrap_or_default();
+    let shown_name = payload
+        .policy
+        .options
+        .get(OPTION_NEMO_POLICY_NAME)
+        .cloned()
+        .unwrap_or_default();
+    let shown_user = payload
+        .policy
+        .options
+        .get(OPTION_NEMO_LOGGED_IN_USER)
+        .cloned()
+        .unwrap_or_default();
     let policy_ref = payload.policy_ref.clone();
     let issued_ts = payload.issued_ts;
     if let Err(err) = apply_policy(payload.policy) {
@@ -1140,6 +1202,10 @@ fn sync_policy() -> ResultType<()> {
     note_policy_applied(&policy_ref);
     // This process polled with this OS user's token (or none): its ticket is that user's.
     crate::nemo_control::remember_user_ticket(&control_ticket);
+    // TBFDesk 1.4.28: the window mirrors the SERVICE's options, and the SYSTEM --server
+    // polls without this user's token (nemo_control LOCAL_USER_TICKET); keep what THIS
+    // user's poll applied per OS user.
+    remember_user_policy(&shown_source, &shown_name, &shown_user);
     nudge_updater(&published_version);
     // Stale-session self-heal: we polled WITH a token, yet the server signalled
     // require-login and did not recognise us (server restart wiped its in-memory
@@ -1155,6 +1221,7 @@ fn sync_policy() -> ResultType<()> {
         log::info!("Nemo management: session token rejected by server; clearing stale login");
         LocalConfig::set_option("access_token".to_owned(), String::new());
         crate::nemo_control::remember_user_ticket("");
+        remember_user_policy("", "", ""); // TBFDesk 1.4.28
         crate::ui_interface::refresh_options();
     }
     Ok(())
@@ -1745,6 +1812,10 @@ mod applied_policy_tests {
             ("nemo-outbound-targets", "123"),
             ("nemo-require-control-ticket", "Y"),
             ("nemo-control-epoch", "7"),
+            // TBFDesk 1.4.28: the applied policy's source/name and the signed-in user
+            ("nemo-policy-source", "user"),
+            ("nemo-policy-name", "Office"),
+            ("nemo-logged-in-user", "bob"),
             // user settings stay, including the user-settable network mode
             ("nemo-company-network-only", "Y"),
             ("custom-rendezvous-server", "tbf.example"),

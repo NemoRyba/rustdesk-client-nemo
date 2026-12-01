@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
+import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -389,15 +390,29 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       final k = widget.ffi.ffiModel.nemoSpanToolbarMonitor.value;
       final m = NemoSpanLayout.toLogical(
           k > 0 && k < span.all.length ? span.all[k] : span.firstMonitor);
-      return Stack(children: [
-        Positioned(
-          left: m.left - CanvasModel.leftToEdge,
-          top: m.top - CanvasModel.topToEdge,
-          width: m.width,
-          height: m.height,
-          child: toolbar,
-        ),
-      ]);
+      // TBFDesk 1.4.28: never outside the window -- clamped to the visible
+      // body (the monitor rects are clipped to the window already, see
+      // NemoDisplayMode._updateSpanLayout); nothing left: top centre.
+      final box =
+          m.shift(Offset(-CanvasModel.leftToEdge, -CanvasModel.topToEdge));
+      return LayoutBuilder(builder: (context, constraints) {
+        final body = Rect.fromLTWH(
+            0,
+            0,
+            constraints.maxWidth.isFinite ? constraints.maxWidth : box.right,
+            constraints.maxHeight.isFinite ? constraints.maxHeight : box.bottom);
+        final r = box.intersect(body);
+        if (r.width <= 0 || r.height <= 0) return toolbar;
+        return Stack(children: [
+          Positioned(
+            left: r.left,
+            top: r.top,
+            width: r.width,
+            height: r.height,
+            child: toolbar,
+          ),
+        ]);
+      });
     });
   }
 
@@ -651,8 +666,9 @@ class _MonitorMenu extends StatelessWidget {
     this.nemoOpenerWindowId,
   }) : super(key: key);
 
-  bool get showMonitorsToolbar =>
-      bind.mainGetUserDefaultOption(key: kKeyShowMonitorsToolbar) == 'Y';
+  // TBFDesk 1.4.28: inline unless the user chose the submenu ('N'), see
+  // nemoShowMonitorsToolbar.
+  bool get showMonitorsToolbar => nemoShowMonitorsToolbar();
 
   bool get supportIndividualWindows =>
       !isWeb && ffi.ffiModel.pi.isSupportMultiDisplay;
@@ -684,17 +700,22 @@ class _MonitorMenu extends StatelessWidget {
   }
 
   Widget buildMonitorSubmenuWidget(BuildContext context) {
+    // TBFDesk 1.4.28: in a session window the checkbox is in the display-mode
+    // menu (_NemoDisplayModeMenu); display windows keep it here.
+    final withCheckbox =
+        supportIndividualWindows && NemoDisplayMode.find(ffi) == null;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         Row(children: buildMonitorList(context, false)),
-        supportIndividualWindows ? Divider() : Offstage(),
-        supportIndividualWindows ? chooseDisplayBehavior() : Offstage(),
+        withCheckbox ? Divider() : Offstage(),
+        withCheckbox ? chooseDisplayBehavior(ffi) : Offstage(),
       ],
     );
   }
 
-  Widget chooseDisplayBehavior() {
+  // TBFDesk 1.4.28: static, shared with _NemoDisplayModeMenu.
+  static Widget chooseDisplayBehavior(FFI ffi) {
     final value =
         bind.sessionGetDisplaysAsIndividualWindows(sessionId: ffi.sessionId) ==
             'Y';
@@ -757,12 +778,11 @@ class _MonitorMenu extends StatelessWidget {
                 width, Colors.white, _ToolbarTheme.blueColor);
           }
           return _IconMenuButton(
-            // TBFDesk: translated tooltips (R11).
-            tooltip: isMulti
-                ? ''
-                : isAllMonitors
-                    ? 'nemo_pick_all'
-                    : '${translate('nemo_display')} ${i + 1}',
+            // TBFDesk: translated tooltips (R11). 1.4.28: in the top row too,
+            // now the default place of the chips.
+            tooltip: isAllMonitors
+                ? 'nemo_pick_all'
+                : '${translate('nemo_display')} ${i + 1}',
             hMargin: isMulti ? null : 6,
             vMargin: isMulti ? null : 12,
             topLevel: false,
@@ -815,9 +835,15 @@ class _MonitorMenu extends StatelessWidget {
         return Offstage();
       }
 
-      final scale = _ToolbarTheme.buttonSize / rect.height * 0.75;
+      final hScale = _ToolbarTheme.buttonSize / rect.height * 0.75;
+      final startX = (_ToolbarTheme.buttonSize - rect.height * hScale) * 0.5;
+      // TBFDesk 1.4.28: the chips are in the top row by default; with many
+      // displays side by side this map is at most three buttons wide, so
+      // the row stays usable (it used to grow with the displays' width).
+      const maxWidth = _ToolbarTheme.buttonSize * 3;
+      final wScale = (maxWidth - startX * 2) / rect.width;
+      final scale = wScale < hScale ? wScale : hScale;
       final startY = (_ToolbarTheme.buttonSize - rect.height * scale) * 0.5;
-      final startX = startY;
 
       final children = <Widget>[];
       for (var i = 0; i < pi.displays.length; i++) {
@@ -1076,6 +1102,11 @@ class ScreenAdjustor {
     final viewStyle =
         await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
     if (viewStyle != kRemoteViewStyleOriginal) {
+      return false;
+    }
+    // TBFDesk 1.4.28: all / span / windows fit the picture to the window
+    // (FfiModel.nemoForceFit): no "adjust window" to the remote size there.
+    if (ffi.ffiModel.nemoForceFit) {
       return false;
     }
     if (!isWeb) {
@@ -3148,6 +3179,7 @@ class NemoDisplayMode {
     if (cur == null || !identical(cur.ffi, ffi)) return;
     _byPeer.remove(ffi.id);
     cur._topoTimer?.cancel();
+    cur._fitWorker?.dispose();
     // TBFDesk 1.4.28: the session window's session went away (tab closed,
     // Disconnect, connection ended) in "windows": close its display windows
     // too, as Sciter does (remote.rs SciterSession::detached ->
@@ -3159,7 +3191,7 @@ class NemoDisplayMode {
     // bar (only the UI was "full screen", see _enterSpan) and its placement
     // back, before the closing window saves its position.
     if (cur._spanChromeHidden || cur.mode.value == span) {
-      cur._restorePlacement();
+      cur._restorePlacement(toMonitor: false);
     }
   }
 
@@ -3180,6 +3212,14 @@ class NemoDisplayMode {
   bool _savedMaximized = false;
   // "span" hid the tab bar and window border (UI-only full screen).
   bool _spanChromeHidden = false;
+  // TBFDesk 1.4.28: the window frame the span layout was made for.
+  Rect? _spanFrame;
+  // TBFDesk 1.4.28: forced fit follows the mode (see the constructor).
+  Worker? _fitWorker;
+  // TBFDesk 1.4.28: the display shown before all / span, to return to on
+  // single (Sciter keeps pi.current_display through them, remote.tis
+  // exitViewAll -> switch_display(pi.current_display)).
+  int? _lastSingle;
   // Monitor / display hot-plug watch (see _checkTopology).
   Timer? _topoTimer;
   String _topoSig = '';
@@ -3187,6 +3227,13 @@ class NemoDisplayMode {
   NemoDisplayMode._(this.ffi) {
     mode =
         (ffi.ffiModel.pi.currentDisplay == kAllDisplayValue ? all : single).obs;
+    // TBFDesk 1.4.28: all / span / windows always fit the shown displays into
+    // the window, whatever the view style (Sciter remote.tis layoutViewAll /
+    // fitInto never read it); single follows the view style. Driven by the
+    // mode itself, so every way into or out of a mode counts.
+    ffi.ffiModel.nemoSetForceFit(mode.value != single);
+    _fitWorker = ever<String>(
+        mode, (m) => ffi.ffiModel.nemoSetForceFit(m != single));
     _loadShown();
     refreshMonitors();
   }
@@ -3325,6 +3372,10 @@ class NemoDisplayMode {
       return;
     }
     final prev = mode.value;
+    // TBFDesk 1.4.28: remember the display on screen ("windows" shows the
+    // leftmost one here, as Sciter's pi.current_display = first).
+    final cur = pi.currentDisplay;
+    if (cur >= 0 && cur < pi.displays.length) _lastSingle = cur;
     // Set first: the display windows closed by _leave() report back, and that
     // must not be taken as the user closing one (Sciter does the same).
     mode.value = m;
@@ -3358,6 +3409,9 @@ class NemoDisplayMode {
   int _singleDisplay() {
     final cur = pi.currentDisplay;
     if (cur >= 0 && cur < pi.displays.length) return cur;
+    // TBFDesk 1.4.28: back from all / span: the display viewed before.
+    final last = _lastSingle;
+    if (last != null && last >= 0 && last < pi.displays.length) return last;
     final sel = _leftToRight(selectedDisplays());
     return sel.isNotEmpty ? sel[0] : 0;
   }
@@ -3401,11 +3455,15 @@ class NemoDisplayMode {
     final wc = WindowController.fromWindowId(windowId);
     _savedFullscreen = stateGlobal.fullscreen.isTrue;
     _savedMaximized = !_savedFullscreen && await wc.isMaximized();
-    _savedFrame = _savedFullscreen ? null : await wc.getFrame();
+    // TBFDesk 1.4.28: the frame in full screen too: it says which monitor
+    // (Sciter remote.tis saveWindowPlacement keeps the rect in any state).
+    _savedFrame = await wc.getFrame();
     _placementSaved = true;
   }
 
-  Future<void> _restorePlacement() async {
+  // [toMonitor]: full screen goes back onto the monitor it was on (off for a
+  // closing window, see remove()).
+  Future<void> _restorePlacement({bool toMonitor = true}) async {
     if (_spanChromeHidden) {
       _spanChromeHidden = false;
       stateGlobal.setFullscreen(false, procWnd: false);
@@ -3418,6 +3476,23 @@ class NemoDisplayMode {
       await Future.delayed(const Duration(milliseconds: 300));
     }
     if (_savedFullscreen) {
+      // TBFDesk 1.4.28: onto the monitor it was full screen on, then full
+      // screen (Sciter restoreWindowPlacement: view.move, then FULL_SCREEN;
+      // like common.dart tryMoveToScreenAndSetFullscreen, but awaited, so the
+      // next mode does not start before it lands). Without the move the window
+      // manager picks the monitor: after span the leftmost/primary one.
+      final f = _savedFrame;
+      if (toMonitor &&
+          stateGlobal.fullscreen.isFalse &&
+          f != null &&
+          f.width > 0 &&
+          f.height > 0) {
+        // "windows" left this window maximized: a move would be ignored.
+        if (await wc.isMaximized()) await wc.unmaximize();
+        await wc.setFrame(Rect.fromLTWH(f.left + f.width * 0.1,
+            f.top + f.height * 0.1, f.width * 0.8, f.height * 0.8));
+        await Future.delayed(const Duration(milliseconds: 300));
+      }
       stateGlobal.setFullscreen(true);
     } else if (_savedMaximized) {
       await wc.maximize();
@@ -3478,6 +3553,7 @@ class NemoDisplayMode {
     await _placeWindow(bbox);
     if (mode.value != span) return true;
     await _updateSpanLayout(mons);
+    _recheckSpanLayout(mons);
     return true;
   }
 
@@ -3500,7 +3576,17 @@ class NemoDisplayMode {
       }
     }
     if (mode.value != span) return;
-    Rect rel(Rect m) => m.shift(Offset(-frame.left, -frame.top));
+    _spanFrame = frame;
+    // TBFDesk 1.4.28: only the part of each monitor the window covers. X11 +
+    // top panel (GNOME/XWayland) keeps the window below the panel, so the
+    // monitor's top edge -- and the toolbar anchored to it -- lay above the
+    // window (lab: no toolbar in span). Native Wayland reports the frame at 0,0.
+    final win = Rect.fromLTWH(0, 0, frame.width, frame.height);
+    Rect rel(Rect m) {
+      final r = m.shift(Offset(-frame.left, -frame.top)).intersect(win);
+      return (r.width > 0 && r.height > 0) ? r : Rect.zero;
+    }
+
     final order = _leftToRight(selectedDisplays());
     final monitors = <int, Rect>{};
     if (order.length == mons.length) {
@@ -3508,13 +3594,29 @@ class NemoDisplayMode {
         monitors[order[k]] = rel(mons[k]);
       }
     }
+    final first = rel(mons[0]);
     ffi.ffiModel.nemoSetSpan(
         NemoSpanLayout(
             monitors: monitors,
-            firstMonitor: rel(mons[0]),
+            firstMonitor: first.isEmpty ? win : first,
             all: [for (final m in mons) rel(m)]));
-    debugPrint('nemo span: ${mons.length} monitors, window $frame, '
+    debugPrint('nemo span: ${mons.length} monitors $mons, window $frame, '
         '${monitors.isNotEmpty ? '1:1 mapping $monitors' : 'proportional'}');
+  }
+
+  // TBFDesk 1.4.28: the window manager may settle the span window (keep it
+  // out of a panel, shrink it) after the frame was read: read it once more
+  // and lay out again if it moved.
+  Future<void> _recheckSpanLayout(List<Rect> mons) async {
+    await Future.delayed(const Duration(milliseconds: 1000));
+    if (mode.value != span || ffi.closed) return;
+    try {
+      final f = await WindowController.fromWindowId(windowId).getFrame();
+      if (f == _spanFrame) return;
+    } catch (_) {
+      return;
+    }
+    await _updateSpanLayout(mons);
   }
 
   // "windows": this window shows the leftmost picked display, MAXIMIZED on the
@@ -3669,9 +3771,11 @@ class NemoDisplayMode {
         if (await wc.isMinimized()) {
           debugPrint('display topology: session window was minimized -> maximized');
           await wc.maximize();
+          // TBFDesk 1.4.28: shown and focused only then -- not on every remote
+          // resolution change (Sciter reapplyDisplayMode steals no focus).
+          await wc.show();
+          await wc.focus();
         }
-        await wc.show();
-        await wc.focus();
       } catch (e) {
         debugPrint('display topology: could not restore the window: $e');
       }
@@ -3822,6 +3926,14 @@ class _NemoDisplayModeMenu extends StatelessWidget {
       item(NemoDisplayMode.span, true),
       item(NemoDisplayMode.windows, true),
     ];
+    // TBFDesk 1.4.28: "Show displays as individual windows", moved here from
+    // the display chips' submenu (operator: the chips are in the top row now,
+    // the checkbox goes with the other display options). Same option, same
+    // condition as there (_MonitorMenu.supportIndividualWindows).
+    if (!isWeb && c.pi.isSupportMultiDisplay) {
+      children.add(Divider());
+      children.add(_MonitorMenu.chooseDisplayBehavior(ffi));
+    }
     // Display picker: which displays the multi-display modes show at once.
     final n = c.pi.displays.length;
     if (n >= 3) {

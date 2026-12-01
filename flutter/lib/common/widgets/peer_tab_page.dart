@@ -203,8 +203,20 @@ class _PeerTabPageState extends State<PeerTabPage>
                 // New state when the book object changes, so it spins for the
                 // book that is actually loading.
                 key: ValueKey(gFFI.abModel.currentName.value),
-                onPressed: () => gFFI.abModel
-                    .pullAb(force: ForcePullAb.listAndCurrent, quiet: false),
+                onPressed: () {
+                  // TBFDesk 1.4.28: Sciter's reload icon always runs getAb
+                  // (index.tis #nemo-refresh-ab), which shows only the progress
+                  // until the server answers (ab.tis abLoading). With a network
+                  // error pullAb returns silently, so the sign-in is refreshed,
+                  // which reloads the book (G26).
+                  if (gFFI.userModel.networkError.isNotEmpty) {
+                    gFFI.userModel.refreshCurrentUser();
+                  } else {
+                    if (kNemoTbfAb) gFFI.abModel.nemoAnswered.value = false;
+                    gFFI.abModel.pullAb(
+                        force: ForcePullAb.listAndCurrent, quiet: false);
+                  }
+                },
                 spinning: gFFI.abModel.currentAbLoading,
                 child: Icon(Icons.refresh, size: 16, color: textColor)),
           ),

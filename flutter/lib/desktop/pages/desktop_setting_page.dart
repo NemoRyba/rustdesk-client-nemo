@@ -2221,14 +2221,13 @@ class _DisplayState extends State<_Display> {
   }
 
   Widget otherRow(String label, String key) {
-    final value = bind.mainGetUserDefaultOption(key: key) == 'Y';
+    // TBFDesk 1.4.28: show_monitors_toolbar is ticked when unset (setting_widgets.dart).
+    final value = otherDefaultSettingValue(key);
     final isOptFixed = isOptionFixed(key);
     onChanged(bool b) async {
       await bind.mainSetUserDefaultOption(
           key: key,
-          value: b
-              ? 'Y'
-              : (key == kOptionEnableFileCopyPaste ? 'N' : defaultOptionNo));
+          value: b ? 'Y' : otherDefaultSettingOff(key));
       setState(() {});
     }
 

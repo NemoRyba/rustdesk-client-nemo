@@ -175,9 +175,29 @@ Future<Map<String, dynamic>> nemoLoginRequest(
   return body;
 }
 
+/// TBFDesk 1.4.28: true while a sealed sign-in runs (any entry point: gate card, dialog,
+/// Settings). The stale-session checks (nemo_gate.dart _dropStaleLogin, mobile
+/// settings_page.dart _nemoDropStaleLogin) skip their reset meanwhile, so a sign-in that
+/// lands between userName being set and the token being stored is never undone.
+int nemoSignInsInFlight = 0;
+bool get nemoSignInInFlight => nemoSignInsInFlight > 0;
+
 /// Sign in with the sealed flow, including the email/2FA step.
 /// null = signed in; otherwise the message to show ('' = cancelled).
 Future<String?> nemoSealedLogin(
+    {required String api,
+    required String username,
+    required String password}) async {
+  nemoSignInsInFlight++;
+  try {
+    return await _nemoSealedLogin(
+        api: api, username: username, password: password);
+  } finally {
+    nemoSignInsInFlight--;
+  }
+}
+
+Future<String?> _nemoSealedLogin(
     {required String api,
     required String username,
     required String password}) async {

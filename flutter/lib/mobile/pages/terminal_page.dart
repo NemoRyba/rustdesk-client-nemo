@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:xterm/xterm.dart';
@@ -63,6 +64,9 @@ class _TerminalPageState extends State<TerminalPage>
     debugPrint(
         '[TerminalPage] Initializing terminal ${widget.terminalId} for peer ${widget.id}');
 
+    // TBFDesk 1.4.28: a reused connection adds no session (no session_add_sync), so
+    // nothing would consume IS_TERMINAL_ADMIN set by connect(); clear it then (G27).
+    final reused = TerminalConnectionManager.hasConnection(widget.id);
     // Use shared FFI instance from connection manager
     _ffi = TerminalConnectionManager.getConnection(
       peerId: widget.id,
@@ -71,6 +75,7 @@ class _TerminalPageState extends State<TerminalPage>
       forceRelay: widget.forceRelay,
       connToken: widget.connToken,
     );
+    if (reused) bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: null);
 
     // Create terminal model with specific terminal ID
     _terminalModel = TerminalModel(_ffi, widget.terminalId);

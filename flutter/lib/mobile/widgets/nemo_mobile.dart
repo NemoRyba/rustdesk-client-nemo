@@ -255,6 +255,9 @@ void showNemoMobileManagementDialog({VoidCallback? onChanged}) {
   final enabledFixed = isOptionFixed(kNemoOptionManagementEnabled) == true;
   final serverFixed = isOptionFixed(kNemoOptionManagementServer) == true;
   final publicKeyFixed = isOptionFixed(kNemoOptionManagementPublicKey) == true;
+  // TBFDesk 1.4.28: Sciter (open_nemo_management_dialog) says why the fields are
+  // grey once a policy locked them, and its OK writes nothing then (G3/G19).
+  final managed = enabledFixed || serverFixed || publicKeyFixed;
   final serverCtrl = TextEditingController(text: oldServer);
   final publicKeyCtrl = TextEditingController(text: oldPublicKey);
   var enabled = oldEnabled;
@@ -335,17 +338,26 @@ void showNemoMobileManagementDialog({VoidCallback? onChanged}) {
                 : (v) => setState(() => enabled = v ?? false),
             title: Text(translate('Enable management control')),
           ),
+          // TBFDesk 1.4.28: the Sciter note under the checkbox when locked.
+          if (managed)
+            Opacity(
+              opacity: 0.7,
+              child: Text(
+                  translate('This value is managed by your administrator.')),
+            ).marginOnly(top: 6),
           if (errMsg.isNotEmpty)
             Text(errMsg, style: const TextStyle(color: Colors.red))
                 .marginOnly(top: 8),
           if (isInProgress) const LinearProgressIndicator().marginOnly(top: 8),
         ],
       ),
+      // TBFDesk 1.4.28: locked = only Close, like the Alias dialog and desktop.
       actions: [
-        dialogButton('Cancel', onPressed: close, isOutline: true),
-        dialogButton('OK', onPressed: isInProgress ? null : submit),
+        if (!managed) dialogButton('Cancel', onPressed: close, isOutline: true),
+        dialogButton(managed ? 'Close' : 'OK',
+            onPressed: managed ? close : (isInProgress ? null : submit)),
       ],
-      onSubmit: submit,
+      onSubmit: managed ? close : submit,
       onCancel: close,
     );
   });

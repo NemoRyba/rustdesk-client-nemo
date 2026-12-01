@@ -68,7 +68,7 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
         if (tabController.state.value.tabs.indexWhere((e) => e.key == id) >=
             0) {
           debugPrint("port forward $id exists");
-          return;
+          return null; // TBFDesk 1.4.28: the handler now returns a value (G8)
         }
         tabController.add(TabInfo(
             key: id,
@@ -89,6 +89,14 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
         tabController.clear();
       } else if (call.method == kWindowActionRebuild) {
         reloadCurrentWindow();
+      } else if (call.method == kWindowEventGetRemoteList) {
+        // TBFDesk 1.4.28: lets connectMainDesktop say "Already connected" (Sciter
+        // new_remote "already-open", index.tis createNewConnect) (G8). RDP shares
+        // this window and the tab key (the peer id); connectMainDesktop skips rdp.
+        return tabController.state.value.tabs
+            .map((e) => e.key)
+            .toList()
+            .join(',');
       }
     });
     Future.delayed(Duration.zero, () {

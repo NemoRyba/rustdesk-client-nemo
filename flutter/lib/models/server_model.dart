@@ -342,7 +342,17 @@ class ServerModel with ChangeNotifier {
     }
   }
 
+  // TBFDesk 1.4.28: Sciter greys a policy-fixed permission row and never writes it
+  // (index.tis pEnable/tRow, data-fixed). Defence in depth behind the greyed row
+  // (mobile server_page _nemoPermissionChangeAllowed) and the Rust guard in
+  // main_set_option: a switch AWAY from the fixed value is refused; one toward it
+  // still goes through, so an OS permission can be granted toward the policy value.
+  bool _nemoFixedRefuses(String key, bool isOk) =>
+      isOptionFixed(key) == true &&
+      isOk == option2bool(key, bind.mainGetOptionSync(key: key));
+
   toggleAudio() async {
+    if (_nemoFixedRefuses(kOptionEnableAudio, _audioOk)) return;
     if (clients.any((c) => !c.disconnected)) {
       await showClientsMayNotBeChangedAlert(parent.target);
     }
@@ -361,6 +371,7 @@ class ServerModel with ChangeNotifier {
   }
 
   toggleFile() async {
+    if (_nemoFixedRefuses(kOptionEnableFileTransfer, _fileOk)) return;
     if (clients.any((c) => !c.disconnected)) {
       await showClientsMayNotBeChangedAlert(parent.target);
     }
@@ -382,6 +393,7 @@ class ServerModel with ChangeNotifier {
   }
 
   toggleClipboard() async {
+    if (_nemoFixedRefuses(kOptionEnableClipboard, _clipboardOk)) return;
     _clipboardOk = !clipboardOk;
     bind.mainSetOption(
         key: kOptionEnableClipboard,
@@ -390,6 +402,7 @@ class ServerModel with ChangeNotifier {
   }
 
   toggleInput() async {
+    if (_nemoFixedRefuses(kOptionEnableKeyboard, _inputOk)) return;
     if (clients.any((c) => !c.disconnected)) {
       await showClientsMayNotBeChangedAlert(parent.target);
     }

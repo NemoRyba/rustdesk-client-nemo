@@ -696,11 +696,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           ));
         }
       }
-      if (bind.mainCurrentIsWayland()) {
-        LinuxCards.add(buildInstallCard(
-            "Warning", "wayland_experiment_tip", "", () async {},
-            marginTop: LinuxCards.isEmpty ? 20.0 : 5.0));
-      } else if (bind.mainIsLoginWayland()) {
+      // TBFDesk 1.4.28: no "Wayland is experimental, please use X11" card. Ubuntu 26.04
+      // has no X11 session and TBFDesk supports Wayland (its windows run under XWayland).
+      // The login-screen card below stays, for an X11 session (unchanged).
+      if (!bind.mainCurrentIsWayland() && bind.mainIsLoginWayland()) {
         LinuxCards.add(buildInstallCard("Warning",
             "Login screen using Wayland is not supported", "", () async {},
             marginTop: LinuxCards.isEmpty ? 20.0 : 5.0));

@@ -214,6 +214,28 @@ List<Widget> ServerConfigImportExportWidgets(
   ];
 }
 
+// TBFDesk 1.4.28: the display chips (1, 2, ..., all) sit in the session
+// toolbar's top row unless the user chose the submenu: an UNSET
+// show_monitors_toolbar means inline, only an explicit 'N' gives the submenu
+// (operator: "one click too many"; Sciter header.tis has the chips inline
+// too). Every reader uses this: the toolbar (remote_toolbar.dart
+// _MonitorMenu), the Display menu (toolbar.dart) and the Settings checkbox.
+bool nemoShowMonitorsToolbar() =>
+    bind.mainGetUserDefaultOption(key: kKeyShowMonitorsToolbar) != 'N';
+
+// TBFDesk 1.4.28: what an "Other default options" checkbox shows, and what
+// unticking it writes. show_monitors_toolbar is ticked when unset (see
+// nemoShowMonitorsToolbar), so unticking must store 'N': '' (defaultOptionNo
+// of a non-custom client) removes the key, which reads as ticked again.
+bool otherDefaultSettingValue(String key) => key == kKeyShowMonitorsToolbar
+    ? nemoShowMonitorsToolbar()
+    : bind.mainGetUserDefaultOption(key: key) == 'Y';
+
+String otherDefaultSettingOff(String key) =>
+    key == kOptionEnableFileCopyPaste || key == kKeyShowMonitorsToolbar
+        ? 'N'
+        : defaultOptionNo;
+
 List<(String, String)> otherDefaultSettings() {
   List<(String, String)> v = [
     ('View Mode', kOptionViewOnly),

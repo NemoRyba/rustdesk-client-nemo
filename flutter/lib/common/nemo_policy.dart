@@ -4,7 +4,9 @@
 
 import 'dart:async';
 
-import 'package:flutter_hbb/common.dart' show translate;
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart' show isDesktop, translate;
+import 'package:flutter_hbb/consts.dart' show kColorWarn;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
@@ -51,6 +53,163 @@ String nemoPolicyProblemText(String raw) {
       why = '($code)';
   }
   return '${translate('nemo_policy_not_applied')} $why';
+}
+
+const String kNemoPolicySource = 'nemo-policy-source';
+const String kNemoPolicyName = 'nemo-policy-name';
+const String kNemoLoggedInUser = 'nemo-logged-in-user';
+const String kNemoPolicyProblem = 'nemo-policy-problem';
+
+/// TBFDesk 1.4.28: which policy this computer runs, e.g. "Policy: Office (user bob)",
+/// from the applied policy's "nemo-policy-source" / "nemo-policy-name" (server 1.1.21+)
+/// and "nemo-logged-in-user". "" when no policy names its source: not managed, no policy
+/// accepted yet, or an older server.
+String nemoAppliedPolicyText(
+    {required String source, required String name, required String user}) {
+  // A named policy, optionally qualified; nothing when the server sent no name.
+  String named([String qualifier = '']) =>
+      name.isEmpty ? '' : (qualifier.isEmpty ? name : '$name ($qualifier)');
+  // The user's own settings / admin, with the signed-in user when known.
+  String withUser(String what) => user.isEmpty ? what : '$what ($user)';
+  final String what;
+  switch (source) {
+    case '':
+      what = '';
+      break;
+    case 'device':
+      what = named();
+      break;
+    case 'device-inline':
+      what = translate('own device settings');
+      break;
+    case 'global':
+      what = translate('global default settings');
+      break;
+    case 'user':
+      what = named(user.isEmpty ? '' : '${translate('user')} $user');
+      break;
+    case 'default':
+      what = named(translate('default for users'));
+      break;
+    case 'user-inline':
+      what = withUser(translate('own user settings'));
+      break;
+    case 'admin':
+      what = withUser(translate('administrator'));
+      break;
+    default:
+      // A source this build does not know (a newer server): its name, if any.
+      what = named();
+  }
+  return what.isEmpty ? '' : '${translate('Policy')}: $what';
+}
+
+/// [nemoAppliedPolicyText] for this computer's options now.
+/// TBFDesk 1.4.28: desktop, signed in: what THIS user's poll applied, from the per-OS-user
+/// "nemo-user-policy-*" LocalConfig keys (nemo_management_client::remember_user_policy).
+/// The option map mirrors the service, which polls without the user's token (Windows
+/// SYSTEM --server; Linux --server with the token of its own start). Otherwise
+/// (signed out, no user resolved yet, Android = one process) the option map.
+String nemoAppliedPolicy() {
+  if (isDesktop && bind.mainGetLocalOption(key: 'access_token').isNotEmpty) {
+    final user = _localOpt(kNemoUserPolicyUser);
+    if (user.isNotEmpty) {
+      return nemoAppliedPolicyText(
+          source: _localOpt(kNemoUserPolicySource),
+          name: _localOpt(kNemoUserPolicyName),
+          user: user);
+    }
+  }
+  return nemoAppliedPolicyText(
+      source: _opt(kNemoPolicySource),
+      name: _opt(kNemoPolicyName),
+      user: _opt(kNemoLoggedInUser));
+}
+
+const String kNemoUserPolicySource = 'nemo-user-policy-source';
+const String kNemoUserPolicyName = 'nemo-user-policy-name';
+const String kNemoUserPolicyUser = 'nemo-user-policy-user';
+
+String _localOpt(String key) => bind.mainGetLocalOption(key: key).trim();
+
+/// The raw "nemo-policy-problem" ("" = the server's current policy is applied).
+String nemoPolicyProblemRaw() => _opt(kNemoPolicyProblem);
+
+/// TBFDesk 1.4.28: the applied-policy line next to the registration status. [text] is
+/// [nemoAppliedPolicy]; while [problem] (raw "nemo-policy-problem") is set, a short
+/// warn-coloured "server policy not applied" follows it, and the tooltip adds the reason
+/// (the warning box on the connection page stays). Nothing when [text] is "".
+/// [mobile]: wraps instead of eliding, and the tooltip opens on tap.
+Widget nemoAppliedPolicyLabel(String text, String problem,
+    {double? fontSize, bool mobile = false}) {
+  if (text.isEmpty) return const SizedBox.shrink();
+  final why = nemoPolicyProblemText(problem);
+  return Tooltip(
+    message: why.isEmpty ? text : '$text\n$why',
+    triggerMode: mobile ? TooltipTriggerMode.tap : null,
+    child: Text.rich(
+      TextSpan(children: [
+        TextSpan(text: text),
+        if (why.isNotEmpty)
+          TextSpan(
+              text: ' – ${translate('server policy not applied')}',
+              style: const TextStyle(color: kColorWarn)),
+      ]),
+      maxLines: mobile ? null : 1,
+      softWrap: mobile,
+      overflow: mobile ? null : TextOverflow.ellipsis,
+      style: TextStyle(fontSize: fontSize),
+    ),
+  );
+}
+
+/// [nemoAppliedPolicyLabel] that re-reads the options once a second, for a page without
+/// a status timer of its own (Android: after NemoRegistrationBadge on the share-screen
+/// page). Updates live when a poll applies a new policy or refuses one.
+class NemoAppliedPolicy extends StatefulWidget {
+  final bool mobile;
+  final double? fontSize;
+
+  const NemoAppliedPolicy({Key? key, this.mobile = false, this.fontSize})
+      : super(key: key);
+
+  @override
+  State<NemoAppliedPolicy> createState() => _NemoAppliedPolicyState();
+}
+
+class _NemoAppliedPolicyState extends State<NemoAppliedPolicy> {
+  Timer? _timer;
+  String _text = '';
+  String _problem = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _refresh());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _refresh() {
+    if (!mounted) return;
+    final text = nemoAppliedPolicy();
+    final problem = nemoPolicyProblemRaw();
+    if (text != _text || problem != _problem) {
+      setState(() {
+        _text = text;
+        _problem = problem;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => nemoAppliedPolicyLabel(_text, _problem,
+      fontSize: widget.fontSize, mobile: widget.mobile);
 }
 
 const String kNemoCompanyNetworkOnly = 'nemo-company-network-only';

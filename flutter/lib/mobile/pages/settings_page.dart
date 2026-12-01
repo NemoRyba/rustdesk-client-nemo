@@ -98,6 +98,12 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _isUsingPublicServer = false;
   var _allowAskForNoteAtEndOfConnection = false;
   var _preventSleepWhileConnected = true;
+  // TBFDesk 1.4.28: the phone keeps Settings outside NemoGate (home_page.dart), so
+  // the gate's 3 s stale-login check (nemo_gate.dart _dropStaleLogin) runs here
+  // while Settings is shown (G2).
+  Timer? _nemoStaleLoginTimer;
+  bool _nemoStaleLoginSeen = false;
+  bool _nemoResettingLogin = false;
 
   _SettingsState() {
     _enableAbr = option2bool(
@@ -148,6 +154,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _nemoStaleLoginTimer = Timer.periodic(
+        const Duration(seconds: 3), (_) => _nemoDropStaleLogin());
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       var update = false;
@@ -220,8 +228,37 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _nemoStaleLoginTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  // TBFDesk 1.4.28: Sciter's account display follows access_token. Once the policy
+  // poll's self-heal has cleared the token, userName must go too (account tile,
+  // Logout, address book). Only on the second consecutive stale tick: a sign-in sets
+  // userName just before nemoSealedLogin stores the token. Same rule as NemoGate.
+  void _nemoDropStaleLogin() {
+    if (!mounted) return;
+    if (nemoSignInInFlight) {
+      _nemoStaleLoginSeen = false;
+      return;
+    }
+    final stale = gFFI.userModel.isLogin &&
+        bind.mainGetLocalOption(key: 'access_token').isEmpty;
+    if (!stale) {
+      _nemoStaleLoginSeen = false;
+      return;
+    }
+    if (!_nemoStaleLoginSeen) {
+      _nemoStaleLoginSeen = true;
+      return;
+    }
+    if (_nemoResettingLogin) return;
+    _nemoStaleLoginSeen = false;
+    _nemoResettingLogin = true;
+    gFFI.userModel
+        .reset(resetOther: true)
+        .whenComplete(() => _nemoResettingLogin = false);
   }
 
   @override
@@ -1253,7 +1290,7 @@ class __DisplayPageState extends State<_DisplayPage> {
   }
 
   SettingsTile otherRow(String label, String key) {
-    final value = bind.mainGetUserDefaultOption(key: key) == 'Y';
+    final value = otherDefaultSettingValue(key);
     final isOptFixed = isOptionFixed(key);
     return SettingsTile.switchTile(
       initialValue: value,
@@ -1262,7 +1299,7 @@ class __DisplayPageState extends State<_DisplayPage> {
           ? null
           : (b) async {
               await bind.mainSetUserDefaultOption(
-                  key: key, value: b ? 'Y' : defaultOptionNo);
+                  key: key, value: b ? 'Y' : otherDefaultSettingOff(key));
               setState(() {});
             },
     );

@@ -10,6 +10,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
+import '../../common/nemo_policy.dart' show NemoAppliedPolicy;
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
 import '../../models/platform_model.dart';
@@ -640,7 +641,13 @@ class ServerInfo extends StatelessWidget {
                           })
                     ])
             ]).marginOnly(left: 40, bottom: 15),
-            ConnectionStateNotification()
+            ConnectionStateNotification(),
+            // TBFDesk 1.4.28: the applied policy, under the status + registration
+            // badge (desktop: status bar). Shown in every status, like desktop.
+            Align(
+                    alignment: Alignment.centerLeft,
+                    child: const NemoAppliedPolicy(mobile: true))
+                .marginOnly(left: 39, top: 4),
           ],
         ));
   }

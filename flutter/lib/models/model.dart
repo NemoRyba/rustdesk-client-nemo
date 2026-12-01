@@ -1715,6 +1715,20 @@ class FfiModel with ChangeNotifier {
   // TBFDesk 1.4.28: bumped whenever the picked displays change (see above).
   final nemoShownTick = 0.obs;
 
+  // TBFDesk 1.4.28: fit the picture into the window both ways, whatever the
+  // view style (the stored style is left alone): set by NemoDisplayMode in
+  // all / span / windows, and for a display window (remote_page.dart). Sciter
+  // remote.tis layoutViewAll / fitInto and its display windows
+  // (foreground-size: contain) always fit. See CanvasModel.updateViewStyle.
+  bool _nemoForceFit = false;
+  bool get nemoForceFit => _nemoForceFit;
+
+  void nemoSetForceFit(bool v, {bool update = true}) {
+    if (_nemoForceFit == v) return;
+    _nemoForceFit = v;
+    if (update) parent.target?.canvasModel.updateViewStyle();
+  }
+
   // TBFDesk: exact "span" display mode (R4, Sciter remote.tis enterSpan /
   // layoutViewAll / handleTileMouse). Set by NemoDisplayMode while this window
   // spans the local monitors, null otherwise.
@@ -2158,12 +2172,15 @@ class ViewStyle {
   final double height;
   final int displayWidth;
   final int displayHeight;
+  // TBFDesk 1.4.28: fit both ways whatever [style] (FfiModel.nemoForceFit).
+  final bool forceFit;
   ViewStyle({
     required this.style,
     required this.width,
     required this.height,
     required this.displayWidth,
     required this.displayHeight,
+    this.forceFit = false,
   });
 
   static defaultViewStyle() {
@@ -2191,6 +2208,7 @@ class ViewStyle {
 
   bool _innerEqual(ViewStyle other) {
     return style == other.style &&
+        forceFit == other.forceFit &&
         ViewStyle._double2Int(other.width) == ViewStyle._double2Int(width) &&
         ViewStyle._double2Int(other.height) == ViewStyle._double2Int(height) &&
         other.displayWidth == displayWidth &&
@@ -2200,6 +2218,7 @@ class ViewStyle {
   @override
   int get hashCode => Object.hash(
         style,
+        forceFit,
         ViewStyle._double2Int(width),
         ViewStyle._double2Int(height),
         displayWidth,
@@ -2210,7 +2229,7 @@ class ViewStyle {
     double s = 1.0;
     // TBFDesk: "shrink" is "adaptive" that never enlarges (R14), "stretch" is
     // "adaptive" that never reduces (the Sciter "Stretch" style).
-    if (isFitViewStyle(style)) {
+    if (forceFit || isFitViewStyle(style)) {
       if (width != 0 &&
           height != 0 &&
           displayWidth != 0 &&
@@ -2218,8 +2237,10 @@ class ViewStyle {
         final s1 = width / displayWidth;
         final s2 = height / displayHeight;
         s = s1 < s2 ? s1 : s2;
-        if (style == kRemoteViewStyleShrink && s > 1.0) s = 1.0;
-        if (style == kRemoteViewStyleStretch && s < 1.0) s = 1.0;
+        if (!forceFit) {
+          if (style == kRemoteViewStyleShrink && s > 1.0) s = 1.0;
+          if (style == kRemoteViewStyleStretch && s < 1.0) s = 1.0;
+        }
       }
     } else if (style == kRemoteViewStyleCustom) {
       // Custom scale is session-scoped and applied in CanvasModel.updateViewStyle()
@@ -2429,12 +2450,16 @@ class CanvasModel with ChangeNotifier {
     updateSize();
     final displayWidth = getDisplayWidth();
     final displayHeight = getDisplayHeight();
+    // TBFDesk 1.4.28: all / span / windows fit regardless of the style.
+    final forceFit =
+        isDesktop && (parent.target?.ffiModel.nemoForceFit ?? false);
     final viewStyle = ViewStyle(
       style: style,
       width: size.width,
       height: size.height,
       displayWidth: displayWidth,
       displayHeight: displayHeight,
+      forceFit: forceFit,
     );
     // If only the Custom scale percent changed, proceed to update even if
     // the basic ViewStyle fields are equal.
@@ -2445,14 +2470,17 @@ class CanvasModel with ChangeNotifier {
     if (_lastViewStyle == viewStyle && style != kRemoteViewStyleCustom) {
       return;
     }
-    if (_lastViewStyle.style != viewStyle.style) {
+    // TBFDesk 1.4.28: also when the forced fit starts / ends: a scroll offset
+    // left from "original" + scrollbar would shift the pointer mapping.
+    if (_lastViewStyle.style != viewStyle.style ||
+        _lastViewStyle.forceFit != viewStyle.forceFit) {
       _resetScroll();
     }
     _lastViewStyle = viewStyle;
     _scale = viewStyle.scale;
 
     // Apply custom scale percent when in Custom mode
-    if (style == kRemoteViewStyleCustom) {
+    if (style == kRemoteViewStyleCustom && !forceFit) {
       try {
         _scale = await getSessionCustomScale(sessionId);
       } catch (e, stack) {
@@ -2463,7 +2491,7 @@ class CanvasModel with ChangeNotifier {
     }
 
     _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi) {
+    if (kIgnoreDpi && !forceFit) {
       if (style == kRemoteViewStyleOriginal) {
         _scale = 1.0 / _devicePixelRatio;
       } else if (_scale != 0 && style == kRemoteViewStyleCustom) {
@@ -2481,7 +2509,7 @@ class CanvasModel with ChangeNotifier {
     if (!isMobile && refreshMousePos) {
       parent.target?.inputModel.refreshMousePos();
     }
-    tryUpdateScrollStyle(Duration.zero, style);
+    if (!forceFit) tryUpdateScrollStyle(Duration.zero, style);
   }
 
   _resetCanvasOffset(int displayWidth, int displayHeight) {
@@ -2797,7 +2825,9 @@ class CanvasModel with ChangeNotifier {
   reset() {
     _scale = _lastViewStyle.scale;
     _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi && _lastViewStyle.style == kRemoteViewStyleOriginal) {
+    if (kIgnoreDpi &&
+        !_lastViewStyle.forceFit &&
+        _lastViewStyle.style == kRemoteViewStyleOriginal) {
       _scale = 1.0 / _devicePixelRatio;
     }
     _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());

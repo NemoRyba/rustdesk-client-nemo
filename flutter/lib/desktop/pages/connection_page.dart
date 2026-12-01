@@ -16,7 +16,12 @@ import 'package:flutter_hbb/models/peer_model.dart';
 
 import '../../common.dart';
 import 'package:flutter_hbb/common/nemo_policy.dart'
-    show nemoPolicyProblemText, NemoOutboundWatch;
+    show
+        nemoPolicyProblemText,
+        NemoOutboundWatch,
+        nemoAppliedPolicy,
+        nemoAppliedPolicyLabel,
+        nemoPolicyProblemRaw;
 import '../../common/formatter/id_formatter.dart';
 import '../../common/widgets/peer_tab_page.dart';
 import '../../common/widgets/autocomplete.dart';
@@ -39,6 +44,10 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   final _svcIsUsingPublicServer = true.obs;
   // TBFDesk (A15): whether the server confirmed this machine's key / ID.
   final _keyConfirmed = false.obs;
+  // TBFDesk 1.4.28: the applied policy ("Policy: ...") and the raw
+  // "nemo-policy-problem", re-read by the same 1 s status refresh as the badge.
+  final _policyText = ''.obs;
+  final _policyProblem = ''.obs;
   Timer? _updateTimer;
 
   double get em => 14.0;
@@ -82,11 +91,14 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
               .marginOnly(left: em),
         );
 
+    setupServerShown() =>
+        !_svcStopped.value &&
+        stateGlobal.svcStatus.value == SvcStatus.ready &&
+        _svcIsUsingPublicServer.value;
+
     setupServerWidget() => Flexible(
           child: Offstage(
-            offstage: !(!_svcStopped.value &&
-                stateGlobal.svcStatus.value == SvcStatus.ready &&
-                _svcIsUsingPublicServer.value),
+            offstage: !setupServerShown(),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
@@ -102,6 +114,11 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
             ),
           ),
         );
+
+    // TBFDesk 1.4.28: which policy this computer runs, after the registration badge.
+    appliedPolicyWidget() =>
+        nemoAppliedPolicyLabel(_policyText.value, _policyProblem.value,
+            fontSize: em);
 
     basicWidget() => Row(
           crossAxisAlignment: CrossAxisAlignment.center,
@@ -127,8 +144,12 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
             if (!isIncomingOnly) startServiceWidget(),
             // ready && public
             // No need to show the guide if is custom client.
-            if (!isIncomingOnly) setupServerWidget(),
+            // TBFDesk 1.4.28: only while shown -- an offstage Flexible still takes half
+            // the free width from the applied-policy text.
+            if (!isIncomingOnly && setupServerShown()) setupServerWidget(),
             _buildRegistrationBadge(),
+            if (!isIncomingOnly && _policyText.value.isNotEmpty)
+              Flexible(child: appliedPolicyWidget().marginOnly(left: em)),
           ],
         );
 
@@ -142,6 +163,12 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                         child: startServiceWidget(),
                         alignment: Alignment.centerLeft)
                     .marginOnly(top: 2.0, left: 22.0),
+                // TBFDesk 1.4.28: no room in the narrow row; its own line.
+                if (_policyText.value.isNotEmpty)
+                  Align(
+                          child: appliedPolicyWidget(),
+                          alignment: Alignment.centerLeft)
+                      .marginOnly(top: 2.0, left: 22.0),
               ],
             )
           : basicWidget()),
@@ -196,6 +223,9 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   }
 
   updateStatus() async {
+    // Sync reads, first: the policy applies whatever the rendezvous status.
+    _policyText.value = nemoAppliedPolicy();
+    _policyProblem.value = nemoPolicyProblemRaw();
     final status =
         jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
     final statusNum = status['status_num'] as int;

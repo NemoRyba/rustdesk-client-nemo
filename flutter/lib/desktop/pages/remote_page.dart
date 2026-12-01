@@ -62,8 +62,18 @@ class RemotePage extends StatefulWidget {
   final bool? isSharedPassword;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
+  // TBFDesk 1.4.28: this display window is being closed by the session window
+  // that opened it (it left or re-ran "windows"): no "closed" report back.
+  final SimpleWrapper<bool> _nemoClosedByOpener = SimpleWrapper(false);
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
+
+  // TBFDesk 1.4.28: called by remote_tab_page.dart before it removes this tab
+  // on kWindowEventNemoCloseDisplaySessions. Per page, not per peer + display:
+  // the report of a window closed by a "windows" re-run arrived after the new
+  // window for the same display was registered and threw the session back to
+  // "all" (Sciter remote.rs detached: a replaced window's close is ignored).
+  void nemoMarkClosedByOpener() => _nemoClosedByOpener.value = true;
 
   @override
   State<RemotePage> createState() {
@@ -194,6 +204,13 @@ class _RemotePageState extends State<RemotePage>
     // Register callback to cancel debounce timer when relative mouse mode is disabled
     _ffi.inputModel.onRelativeMouseModeDisabled =
         _cancelPointerLockCenterDebounceTimer;
+
+    // TBFDesk 1.4.28: a display window fits its display into the window
+    // whatever the view style (Sciter display windows: foreground-size:
+    // contain), see FfiModel.nemoForceFit.
+    if (_isNemoDisplayWindow) {
+      _ffi.ffiModel.nemoSetForceFit(true, update: false);
+    }
 
     // TBFDesk 1.4.28: the display window's name hint, see _nemoDisplayHint.
     if (_isNemoDisplayWindow) {
@@ -357,7 +374,9 @@ class _RemotePageState extends State<RemotePage>
     // TBFDesk: display modes (R4).
     _nemoDisplayModeRestore?.dispose();
     NemoDisplayMode.remove(_ffi);
-    if (closeSession && _isNemoDisplayWindow) {
+    if (closeSession &&
+        _isNemoDisplayWindow &&
+        !widget._nemoClosedByOpener.value) {
       // Tell the window that opened this one for a display: in "windows"
       // mode it goes back to "all" rather than stream into nothing.
       DesktopMultiWindow.invokeMethod(
@@ -815,8 +834,11 @@ class _ImagePaintState extends State<ImagePaint> {
     final s = c.scale;
 
     // TBFDesk: every style that scales to the window (adaptive, shrink, stretch).
-    bool isViewAdaptive() => isFitViewStyle(c.viewStyle.style);
-    bool isViewOriginal() => c.viewStyle.style == kRemoteViewStyleOriginal;
+    // 1.4.28: and any style while the display mode forces the fit.
+    bool isViewAdaptive() =>
+        c.viewStyle.forceFit || isFitViewStyle(c.viewStyle.style);
+    bool isViewOriginal() =>
+        !c.viewStyle.forceFit && c.viewStyle.style == kRemoteViewStyleOriginal;
 
     mouseRegion({child}) => Obx(() {
           double getCursorScale() {
@@ -1196,7 +1218,9 @@ class CursorPaint extends StatelessWidget {
     double x = (m.x - hotx) * c.scale + cx;
     double y = (m.y - hoty) * c.scale + cy;
     double scale = 1.0;
-    final isViewOriginal = c.viewStyle.style == kRemoteViewStyleOriginal;
+    // TBFDesk 1.4.28: not while the display mode forces the fit.
+    final isViewOriginal = !c.viewStyle.forceFit &&
+        c.viewStyle.style == kRemoteViewStyleOriginal;
     if (zoomCursor.value || isViewOriginal) {
       x = m.x - hotx + cx / c.scale;
       y = m.y - hoty + cy / c.scale;
