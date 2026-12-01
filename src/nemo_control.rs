@@ -101,7 +101,11 @@ pub struct TicketClock {
     /// then the machine has not heard from the server since, so it cannot have learned of
     /// a revocation either.
     pub last_policy_ts: u64,
-    /// How far past its expiry the grace reaches (0 = no grace).
+    /// Server time now, as far as this machine can tell (last contact + local time since):
+    /// the grace cap is measured in it, not on this machine's own clock.
+    pub server_now: u64,
+    /// How far past its expiry the grace reaches (0 = no grace: also whenever this process
+    /// has not seen the server unreachable -- nemo_management_client::ServerContact).
     pub grace_cap: u64,
 }
 
@@ -112,6 +116,7 @@ impl TicketClock {
             now,
             skew: CLOCK_SKEW_SECS,
             last_policy_ts: u64::MAX,
+            server_now: now,
             grace_cap: 0,
         }
     }
@@ -129,16 +134,21 @@ fn skew_from_option(raw: &str) -> u64 {
 
 /// The target's clock facts from this machine's configuration.
 fn ticket_clock() -> TicketClock {
+    let now = now();
+    // Grace only while polling is on, this process has polled, and the latest poll got no
+    // answer at all; the last contact and the cap in server time (nemo_management_client).
     #[cfg(feature = "nemo-management-client")]
-    let last_policy_ts = crate::nemo_management_client::last_accepted_policy_ts();
-    // Without the management client there is no poll, so nothing could ever end a grace.
+    let (last_policy_ts, server_now, grace_possible) =
+        crate::nemo_management_client::grace_facts(now);
+    // Without the management client there is no poll: never a grace.
     #[cfg(not(feature = "nemo-management-client"))]
-    let last_policy_ts = u64::MAX;
+    let (last_policy_ts, server_now, grace_possible) = (u64::MAX, now, false);
     TicketClock {
-        now: now(),
+        now,
         skew: skew_from_option(&Config::get_option(OPTION_CLOCK_TOLERANCE)),
         last_policy_ts,
-        grace_cap: GRACE_CAP_SECS,
+        server_now,
+        grace_cap: if grace_possible { GRACE_CAP_SECS } else { 0 },
     }
 }
 
@@ -330,10 +340,11 @@ pub fn check_with(
     // server refuses an expired ticket as before: the controller has to poll again.
     let mut grace = false;
     if clock.now > t.exp.saturating_add(clock.skew) {
-        let in_grace = known_epoch > 0
+        let in_grace = clock.grace_cap > 0
+            && known_epoch > 0
             && t.epoch == known_epoch
             && clock.last_policy_ts <= t.exp
-            && clock.now <= t.exp.saturating_add(clock.grace_cap);
+            && clock.server_now <= t.exp.saturating_add(clock.grace_cap);
         if !in_grace {
             return Err(invalid(EXPIRED));
         }
@@ -907,6 +918,7 @@ mod tests {
             now,
             skew: CLOCK_SKEW_SECS,
             last_policy_ts,
+            server_now: now,
             grace_cap: GRACE_CAP_SECS,
         }
     }
@@ -931,10 +943,16 @@ mod tests {
         assert!(ck(501, clock(late, 8_500)).is_err());
         // A ticket from an epoch the target does not know (older or newer) is not graced.
         assert!(ck(499, clock(late, 8_500)).is_err());
-        // A target that never learned an epoch grants no grace.
-        assert!(ck(0, clock(late, 0)).is_err());
-        // Past the cap: refused.
+        // Past the cap -- measured in SERVER time: a target whose own clock is far behind
+        // still ends the grace when the server's time is past the cap, and a target whose
+        // clock runs ahead keeps it while the server's time is inside.
         assert!(ck(500, clock(9_000 + GRACE_CAP_SECS + 1, 8_500)).is_err());
+        let mut behind = clock(late, 8_500);
+        behind.server_now = 9_000 + GRACE_CAP_SECS + 1;
+        assert!(ck(500, behind).is_err());
+        let mut ahead = clock(9_000 + GRACE_CAP_SECS + 100, 8_500);
+        ahead.server_now = 9_000 + GRACE_CAP_SECS - 100;
+        assert!(ck(500, ahead).unwrap().unwrap().grace);
         // No grace configured (strict): refused.
         assert!(check(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 500, late).is_err());
         // Inside the normal window nothing is marked as grace.
@@ -943,6 +961,32 @@ mod tests {
         let mut c = clock(late, 8_500);
         assert!(check_with(&raw, &sig, "480170882", "352069946", "c2", &f.mgmt.0, 500, c).is_err());
         assert!(check_with(&raw, &sig, "999999999", "352069946", "c1", &f.mgmt.0, 500, c).is_err());
+        c.grace_cap = 0;
+        assert!(check_with(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 500, c).is_err());
+    }
+
+    #[test]
+    fn a_target_that_never_learned_an_epoch_grants_no_grace_even_to_an_epoch_0_ticket() {
+        // The known_epoch > 0 guard on its own: ticket epoch 0 == known epoch 0 would match.
+        let mut f = fixture();
+        f.ticket.epoch = 0;
+        let raw = issue(&f.ticket, &f.mgmt.1);
+        let sig = present(&f, &raw, "352069946", "c1");
+        let late = 9_000 + CLOCK_SKEW_SECS + 60;
+        assert!(check_with(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 0, clock(late, 0)).is_err());
+        // Inside its validity the same ticket is fine (the guard is about the grace only).
+        assert!(check_with(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 0, clock(2_000, 0)).is_ok());
+    }
+
+    #[test]
+    fn no_grace_unless_the_process_found_the_server_unreachable() {
+        // The ticket would be in grace on every other fact (epoch, last contact, cap) ...
+        let f = fixture();
+        let raw = issue(&f.ticket, &f.mgmt.1);
+        let sig = present(&f, &raw, "352069946", "c1");
+        let late = 9_000 + CLOCK_SKEW_SECS + 60;
+        let mut c = clock(late, 8_500);
+        // ... but ticket_clock() gives grace_cap 0 whenever ServerContact says no.
         c.grace_cap = 0;
         assert!(check_with(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 500, c).is_err());
     }
@@ -958,7 +1002,7 @@ mod tests {
         let raw = issue(&f.ticket, &f.mgmt.1);
         let sig = present(&f, &raw, "352069946", "c1");
         let at = |now: u64, skew: u64| {
-            let c = TicketClock { now, skew, last_policy_ts: u64::MAX, grace_cap: 0 };
+            let c = TicketClock { now, skew, last_policy_ts: u64::MAX, server_now: now, grace_cap: 0 };
             check_with(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 500, c)
         };
         // A target 10 min slow: the ticket looks issued in its future.

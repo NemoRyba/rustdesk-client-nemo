@@ -2465,6 +2465,12 @@ impl Deref for LoginConfigHandler {
 }
 
 impl LoginConfigHandler {
+    /// 1.4.28: the id this session's control-ticket proof is signed for
+    /// (nemo_ticket_proof_target with this session's typed address and proven id).
+    fn nemo_ticket_proof_target(&self, username: &str) -> String {
+        nemo_ticket_proof_target(&self.id, self.nemo_proven_id.as_deref(), username)
+    }
+
     /// Initialize the login config handler.
     ///
     /// # Arguments
@@ -3435,7 +3441,7 @@ impl LoginConfigHandler {
         // this user and refuses the session when it requires authorization and none is
         // presented. Sent on every path, direct sessions included -- those never pass
         // the server, which is exactly why the target has to see this (nemo_control).
-        let proof_target = nemo_ticket_proof_target(&self.id, self.nemo_proven_id.as_deref(), &lr.username);
+        let proof_target = self.nemo_ticket_proof_target(&lr.username);
         if let Some((ticket, sig)) = crate::nemo_control::login_proof(&proof_target, &self.hash.challenge) {
             lr.nemo_control_ticket = ticket;
             lr.nemo_control_sig = sig.into();
@@ -5069,7 +5075,21 @@ mod nemo_h33_tests {
 
 #[cfg(test)]
 mod nemo_typed_address_tests {
-    use super::nemo_ticket_proof_target;
+    use super::{nemo_ticket_proof_target, LoginConfigHandler};
+
+    #[test]
+    fn the_proven_id_on_the_session_reaches_the_ticket_proof() {
+        // What _start stores for a typed address is what create_login_msg signs for.
+        let mut lc = LoginConfigHandler::default();
+        lc.id = "192.168.1.20:21118".to_owned();
+        assert_eq!(lc.nemo_ticket_proof_target("192.168.1.20:21118"), "192.168.1.20:21118");
+        lc.nemo_proven_id = Some("352069946".to_owned());
+        assert_eq!(lc.nemo_ticket_proof_target("192.168.1.20:21118"), "352069946");
+        // An id session ignores it.
+        lc.id = "352069946".to_owned();
+        lc.nemo_proven_id = Some("111111111".to_owned());
+        assert_eq!(lc.nemo_ticket_proof_target("352069946"), "352069946");
+    }
 
     #[test]
     fn a_typed_address_signs_the_ticket_proof_for_the_proven_id() {
