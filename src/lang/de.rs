@@ -898,6 +898,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("nemo_policy_signature", "Ihre Signatur passt nicht zum Server-Schlüssel dieses Computers (falscher Server oder falsche Einrichtungszeichenfolge?)."),
         ("nemo_policy_failed", "Der Server ist nicht erreichbar oder lehnt diesen Computer ab:"),
         ("nemo_policy_nokey", "Auf diesem Computer ist kein Geräteschlüssel installiert. Bitte die Einrichtungszeichenfolge oder den Geräteschlüssel von Ihrem Administrator importieren."),
+        ("nemo_uninstall_purge_question", "Auch die TBFDesk-Konfiguration auf diesem Computer löschen (ID, Geräteschlüssel, Servereinstellungen, Richtlinie)?\n\nJa: Eine neue Installation beginnt von vorn und muss neu eingerichtet werden (Einrichtungszeichenfolge oder Geräteschlüssel).\nNein: Die Konfiguration bleibt erhalten; eine Neuinstallation macht mit derselben ID und denselben Einstellungen weiter."),
         ("nemo_policy_claim_pending", "Ihr Administrator hat den Geräteschlüssel dieses Computers noch nicht bestätigt (Freigabe im Dashboard)."),
         ("nemo_policy_claim_denied", "Ihr Administrator hat den Geräteschlüssel dieses Computers abgelehnt. Bitte eine neue Einrichtungszeichenfolge anfordern."),
         ("nemo_policy_key_refused", "Der Server akzeptiert den Geräteschlüssel dieses Computers nicht (im Dashboard ersetzt oder gelöscht). Bitte die aktuelle Einrichtungszeichenfolge importieren."),

@@ -51,6 +51,8 @@ pub mod nemo_setup;
 // endpoint pushed to it simply finds an empty map.
 pub mod nemo_direct;
 pub mod nemo_control;
+// Uninstall "and delete the configuration" (Windows prompt / --purge-config, Linux purge).
+pub mod nemo_purge;
 // "Open log folder" / "Copy recent log" in the ⋮ menu: the main log and the session log
 // together, redacted, so a support exchange is one paste.
 // Also on mobile: "Share log" collects through it (open_folder is desktop-only in use).

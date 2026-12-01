@@ -4,7 +4,22 @@ set -e
 
 case $1 in
     purge)
-		rm -rf /root/.config/rustdesk || true
+		# TBFDesk 1.4.28: `apt purge` also deletes the configuration of root and of every
+		# user (ID, keys, server settings, policy), so a new install starts fresh and has to
+		# be provisioned again; `apt remove` keeps it. All homes, not only root: the service
+		# copies root's config to the logged-in user's at start, and vice versa.
+		# The pre-rename "rustdesk" directories only when they hold a TBFDesk option
+		# (nemo-...): the first start of a new install would copy them back
+		# (Config::migrate_legacy_app_name); an upstream RustDesk's config is left alone.
+		getent passwd | cut -d: -f6 | sort -u | while read -r home; do
+			[ -n "$home" ] && [ "$home" != "/" ] || continue
+			if [ -d "$home/.config/tbfdesk" ]; then
+				rm -rf "$home/.config/tbfdesk" || true
+			fi
+			if [ -d "$home/.config/rustdesk" ] && grep -qs 'nemo-' "$home/.config/rustdesk/"RustDesk*.toml; then
+				rm -rf "$home/.config/rustdesk" || true
+			fi
+		done
         ;;
 esac
 

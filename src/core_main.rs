@@ -388,7 +388,14 @@ pub fn core_main() -> Option<Vec<String>> {
         {
             use crate::platform;
             if args[0] == "--uninstall" {
-                if let Err(err) = platform::uninstall_me(true) {
+                // TBFDesk 1.4.28: optionally delete the configuration too, so a new
+                // install starts fresh (nemo_purge.rs). Decided BEFORE the uninstall
+                // script runs: that script kills this process.
+                let purge = crate::nemo_purge::decide_windows(&args);
+                if purge {
+                    log::info!("uninstall: the configuration will be deleted (service profile + every user profile)");
+                }
+                if let Err(err) = platform::uninstall_me_purge(true, purge) {
                     log::error!("Failed to uninstall: {}", err);
                 }
                 return None;

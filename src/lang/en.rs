@@ -309,6 +309,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("nemo_policy_signature", "its signature does not match this computer's server key (wrong server or setup string?)."),
         ("nemo_policy_failed", "the server could not be reached or refused this computer:"),
         ("nemo_policy_nokey", "this computer has no device key. Import the setup string or device key your administrator gave you."),
+        ("nemo_uninstall_purge_question", "Also delete the TBFDesk configuration on this computer (ID, device key, server settings, policy)?\n\nYes: a new installation starts fresh and has to be provisioned again (setup string or device key).\nNo: the configuration stays; a reinstall continues with the same ID and settings."),
         ("nemo_policy_claim_pending", "your administrator has not confirmed this computer's device key yet (Approve in the dashboard)."),
         ("nemo_policy_claim_denied", "your administrator denied this computer's device key. Ask for a new setup string."),
         ("nemo_policy_key_refused", "the server does not accept this computer's device key (replaced or deleted in the dashboard). Import the current setup string."),

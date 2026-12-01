@@ -2002,7 +2002,21 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> String {
 }
 
 pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
-    run_cmds(get_uninstall(kill_self, true), true, "uninstall")
+    uninstall_me_purge(kill_self, false)
+}
+
+/// TBFDesk 1.4.28: the uninstall, optionally deleting the configuration of the service
+/// profile and every user profile at its end (crate::nemo_purge, after the service and the
+/// processes are stopped; this script also kills the calling process).
+pub fn uninstall_me_purge(kill_self: bool, purge_config: bool) -> ResultType<()> {
+    let mut cmds = get_uninstall(kill_self, true);
+    if purge_config {
+        cmds.push_str(&crate::nemo_purge::windows_purge_script(
+            &crate::get_app_name(),
+            config::LEGACY_APP_NAME,
+        ));
+    }
+    run_cmds(cmds, true, "uninstall")
 }
 
 fn write_cmds(cmds: String, ext: &str, tip: &str) -> ResultType<std::path::PathBuf> {
