@@ -342,7 +342,13 @@ pub fn apply_setup(bundle: &SetupBundle) -> SetupOutcome {
 
 /// Import from a string or a file path, for `--import-setup` and the UI's file picker.
 pub fn import_setup(arg: &str) -> ResultType<SetupOutcome> {
-    let bundle = parse_setup(&read_setup_arg(arg)?)?;
+    import_setup_text(&read_setup_arg(arg)?)
+}
+
+/// Import already-read setup text (`read_setup_arg`): for callers that need the text a
+/// second time, e.g. to push it into the running service as well (stdin reads only once).
+pub fn import_setup_text(text: &str) -> ResultType<SetupOutcome> {
+    let bundle = parse_setup(text)?;
     Ok(apply_setup(&bundle))
 }
 

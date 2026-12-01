@@ -400,7 +400,11 @@ impl Client {
                 peer.to_owned()
             };
             let mut conn = connect_tcp_local(addr, None, CONNECT_TIMEOUT).await?;
-            let pk = Self::secure_connection_typed_address(&mut conn).await?;
+            let proven = Self::secure_connection_typed_address(&mut conn).await?;
+            // 1.4.28: the control-ticket proof must name the id the peer PROVED, not the
+            // address the user typed -- the target checks the proof against its own id.
+            let pk = proven.as_ref().map(|(pk, _)| pk.clone());
+            interface.get_lch().write().unwrap().nemo_proven_id = proven.map(|(_, id)| id);
             return Ok((
                 (conn, true, pk, None, "TCP"),
                 (0, "".to_owned()),
@@ -1320,9 +1324,12 @@ impl Client {
     /// TBFDesk 1.4.28: the handshake for an address the user TYPED (no id requested, so
     /// there is nothing to bind the proven id to): the peer's self-signed SignedId must
     /// verify against the server-anchored key of the id it claims, or the connection is
-    /// refused before anything is sent. Some(pk) = encrypted. None only when the policy
-    /// explicitly allows plaintext (nemo-require-encrypted-session = N): the old raw stream.
-    async fn secure_connection_typed_address(conn: &mut Stream) -> ResultType<Option<Vec<u8>>> {
+    /// refused before anything is sent. Some((pk, proven id)) = encrypted. None only when the
+    /// policy explicitly allows plaintext (nemo-require-encrypted-session = N): the old raw
+    /// stream.
+    async fn secure_connection_typed_address(
+        conn: &mut Stream,
+    ) -> ResultType<Option<(Vec<u8>, String)>> {
         if !crate::common::nemo_require_encrypted_session() {
             // Explicit policy "N": the old raw stream, untouched.
             return Ok(None);
@@ -1352,7 +1359,7 @@ impl Client {
         });
         timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
         conn.set_key(secret);
-        Ok(Some(sign_pk.0.to_vec()))
+        Ok(Some((sign_pk.0.to_vec(), id)))
     }
 
     // B: establish an encrypted session on a DIRECT-IP connection (no rendezvous broker)
@@ -2394,6 +2401,18 @@ struct ConnToken {
     session_id: u64,
 }
 
+/// 1.4.28: the id a control-ticket proof is signed for. A session to a TYPED address signs
+/// for the id the peer proved in the handshake; every other session for the id it logs in
+/// as (`username`). A typed address without a proven id (plaintext allowed by policy)
+/// keeps the old behaviour: the proof then cannot match and the target decides.
+fn nemo_ticket_proof_target(session_id: &str, proven_id: Option<&str>, username: &str) -> String {
+    let typed = hbb_common::is_ip_str(session_id) || hbb_common::is_domain_port_str(session_id);
+    match proven_id {
+        Some(id) if typed && !id.trim().is_empty() => id.to_owned(),
+        _ => username.to_owned(),
+    }
+}
+
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
@@ -2430,6 +2449,11 @@ pub struct LoginConfigHandler {
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
+    /// 1.4.28: for a TYPED address (bare IP / host:port), the id the peer proved with its
+    /// server-anchored key (secure_connection_typed_address). The control-ticket proof is
+    /// signed for this id -- never for the typed string, which the target cannot accept
+    /// without letting a login be relayed to another machine.
+    pub nemo_proven_id: Option<String>,
 }
 
 impl Deref for LoginConfigHandler {
@@ -3411,7 +3435,8 @@ impl LoginConfigHandler {
         // this user and refuses the session when it requires authorization and none is
         // presented. Sent on every path, direct sessions included -- those never pass
         // the server, which is exactly why the target has to see this (nemo_control).
-        if let Some((ticket, sig)) = crate::nemo_control::login_proof(&lr.username, &self.hash.challenge) {
+        let proof_target = nemo_ticket_proof_target(&self.id, self.nemo_proven_id.as_deref(), &lr.username);
+        if let Some((ticket, sig)) = crate::nemo_control::login_proof(&proof_target, &self.hash.challenge) {
             lr.nemo_control_ticket = ticket;
             lr.nemo_control_sig = sig.into();
         }
@@ -5039,5 +5064,26 @@ mod nemo_h33_tests {
         }
         // Unchanged for everything else: a plain reset during a normal session retries.
         assert!(check_if_retry("error", "Connection Error", "Reset by the peer", false));
+    }
+}
+
+#[cfg(test)]
+mod nemo_typed_address_tests {
+    use super::nemo_ticket_proof_target;
+
+    #[test]
+    fn a_typed_address_signs_the_ticket_proof_for_the_proven_id() {
+        // Typed IP / IP:port / host:port with a proven id: the proof names the peer's id,
+        // which is what the target verifies against (its own id).
+        assert_eq!(nemo_ticket_proof_target("192.168.1.20", Some("352069946"), "192.168.1.20"), "352069946");
+        assert_eq!(nemo_ticket_proof_target("127.0.0.1:21118", Some("12513041"), "127.0.0.1:21118"), "12513041");
+        assert_eq!(nemo_ticket_proof_target("pc.example.com:21118", Some("12513041"), "pc.example.com:21118"), "12513041");
+        // A normal id session never takes a proven id (none is ever set; and if one were
+        // stale, the session's own id wins).
+        assert_eq!(nemo_ticket_proof_target("352069946", None, "352069946"), "352069946");
+        assert_eq!(nemo_ticket_proof_target("352069946", Some("111111111"), "352069946"), "352069946");
+        // A typed address without a proven id (plaintext allowed by policy): unchanged.
+        assert_eq!(nemo_ticket_proof_target("192.168.1.20", None, "192.168.1.20"), "192.168.1.20");
+        assert_eq!(nemo_ticket_proof_target("192.168.1.20", Some("  "), "192.168.1.20"), "192.168.1.20");
     }
 }

@@ -76,8 +76,71 @@ pub const NEMO_CONTROL_SETTINGS: &[&str] = &[
     OPTION_DISABLE_LOCAL_PASSWORD,
 ];
 
-/// Tolerated clock difference between server and target, both ways.
+/// Tolerated clock difference between server and target, both ways -- the floor. 1.4.28:
+/// the server's "Allowed clock difference" (nemo-clock-tolerance-secs, pushed in every
+/// policy) widens it, as everywhere else in the client (ticket_clock).
 const CLOCK_SKEW_SECS: u64 = 300;
+/// The server pushes the operator's clock tolerance under this key (server 1.1.19+).
+const OPTION_CLOCK_TOLERANCE: &str = "nemo-clock-tolerance-secs";
+/// The server caps its tolerance at 3600 s; a corrupt value must not widen it further.
+const MAX_CLOCK_SKEW_SECS: u64 = 3600;
+/// 1.4.28 outage grace: how long past its expiry a ticket can still be honoured while this
+/// machine itself cannot reach the management server (operator decision 2026-12-01).
+const GRACE_CAP_SECS: u64 = 7 * 24 * 3600;
+
+/// The time facts a ticket is judged against on the target. Kept apart from the ticket
+/// checks so the whole decision stays pure and unit-tested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TicketClock {
+    /// This machine's clock (epoch seconds).
+    pub now: u64,
+    /// Tolerated clock difference, both ways.
+    pub skew: u64,
+    /// Server time (issued_ts) of the newest policy this machine has ACCEPTED -- 0 = none.
+    /// A ticket is honoured past its expiry only when this is not newer than the expiry:
+    /// then the machine has not heard from the server since, so it cannot have learned of
+    /// a revocation either.
+    pub last_policy_ts: u64,
+    /// How far past its expiry the grace reaches (0 = no grace).
+    pub grace_cap: u64,
+}
+
+impl TicketClock {
+    /// The strict window of tickets before 1.4.28: fixed skew, no grace.
+    pub fn strict(now: u64) -> Self {
+        Self {
+            now,
+            skew: CLOCK_SKEW_SECS,
+            last_policy_ts: u64::MAX,
+            grace_cap: 0,
+        }
+    }
+}
+
+/// max(300 s, the server's tolerance), capped like the server caps it.
+fn skew_from_option(raw: &str) -> u64 {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .map(|t| t.min(MAX_CLOCK_SKEW_SECS))
+        .unwrap_or(0)
+        .max(CLOCK_SKEW_SECS)
+}
+
+/// The target's clock facts from this machine's configuration.
+fn ticket_clock() -> TicketClock {
+    #[cfg(feature = "nemo-management-client")]
+    let last_policy_ts = crate::nemo_management_client::last_accepted_policy_ts();
+    // Without the management client there is no poll, so nothing could ever end a grace.
+    #[cfg(not(feature = "nemo-management-client"))]
+    let last_policy_ts = u64::MAX;
+    TicketClock {
+        now: now(),
+        skew: skew_from_option(&Config::get_option(OPTION_CLOCK_TOLERANCE)),
+        last_policy_ts,
+        grace_cap: GRACE_CAP_SECS,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Ticket {
@@ -127,6 +190,8 @@ pub struct Grant {
     pub user: String,
     pub admin: bool,
     pub permissions: u64,
+    /// 1.4.28: honoured past its expiry under the outage grace (logged by log_grant).
+    pub grace: bool,
 }
 
 fn now() -> u64 {
@@ -144,8 +209,23 @@ pub fn challenge_message(target_id: &str, challenge: &str) -> Vec<u8> {
 }
 
 /// `payload_b64.sig_b64` -> the ticket, if the management key signed it and it is
-/// within its validity window.
+/// within its validity window (the strict window: fixed skew, no grace).
 pub fn parse_and_verify(raw: &str, mgmt_pk: &sign::PublicKey, now: u64) -> Result<Ticket, String> {
+    let t = verify_signature(raw, mgmt_pk)?;
+    if now > t.exp.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(EXPIRED.to_owned());
+    }
+    if t.iat > now.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(FUTURE.to_owned());
+    }
+    Ok(t)
+}
+
+const EXPIRED: &str = "the authorization has expired; the connecting computer must poll the server again";
+const FUTURE: &str = "the authorization is dated in the future (check the clocks)";
+
+/// The ticket, if the management key signed it -- no time checks.
+fn verify_signature(raw: &str, mgmt_pk: &sign::PublicKey) -> Result<Ticket, String> {
     let (payload_b64, sig_b64) = raw.trim().split_once('.').ok_or("malformed ticket")?;
     let payload = crate::common::decode64(payload_b64).map_err(|_| "malformed ticket")?;
     let sig_bytes = crate::common::decode64(sig_b64).map_err(|_| "malformed ticket")?;
@@ -156,12 +236,6 @@ pub fn parse_and_verify(raw: &str, mgmt_pk: &sign::PublicKey, now: u64) -> Resul
     let t: Ticket = serde_json::from_slice(&payload).map_err(|_| "malformed ticket")?;
     if t.v != 1 {
         return Err(format!("unsupported ticket version {}", t.v));
-    }
-    if now > t.exp.saturating_add(CLOCK_SKEW_SECS) {
-        return Err("the authorization has expired; the connecting computer must poll the server again".to_owned());
-    }
-    if t.iat > now.saturating_add(CLOCK_SKEW_SECS) {
-        return Err("the authorization is dated in the future (check the clocks)".to_owned());
     }
     Ok(t)
 }
@@ -204,7 +278,8 @@ pub fn login_proof(target_id: &str, challenge: &str) -> Option<(String, Vec<u8>)
 }
 
 /// Target side, pure: decide on a presented ticket. `Ok(None)` = none presented,
-/// `Err(reason)` = presented but not valid for this connection.
+/// `Err(reason)` = presented but not valid for this connection. The strict window (fixed
+/// skew, no grace); `check_with` is the full decision.
 #[allow(clippy::too_many_arguments)]
 pub fn check(
     ticket: &str,
@@ -216,11 +291,54 @@ pub fn check(
     known_epoch: u64,
     now: u64,
 ) -> Result<Option<Grant>, Refusal> {
+    check_with(
+        ticket,
+        sig,
+        controller_id,
+        my_id,
+        challenge,
+        mgmt_pk,
+        known_epoch,
+        TicketClock::strict(now),
+    )
+}
+
+/// Target side, pure, with the clock facts (tolerance, outage grace).
+#[allow(clippy::too_many_arguments)]
+pub fn check_with(
+    ticket: &str,
+    sig: &[u8],
+    controller_id: &str,
+    my_id: &str,
+    challenge: &str,
+    mgmt_pk: &sign::PublicKey,
+    known_epoch: u64,
+    clock: TicketClock,
+) -> Result<Option<Grant>, Refusal> {
     if ticket.trim().is_empty() {
         return Ok(None);
     }
     let invalid = |r: &str| Refusal::Invalid(r.to_owned());
-    let t = parse_and_verify(ticket, mgmt_pk, now).map_err(Refusal::Invalid)?;
+    let t = verify_signature(ticket, mgmt_pk).map_err(Refusal::Invalid)?;
+    if t.iat > clock.now.saturating_add(clock.skew) {
+        return Err(invalid(FUTURE));
+    }
+    // 1.4.28 outage grace: past its expiry a ticket is honoured only while (a) it carries
+    // exactly the authorization epoch this machine knows -- nothing it knows of was revoked
+    // since -- and (b) this machine has accepted no policy since the ticket ran out, so it
+    // cannot have learned of a later revocation either; capped. A machine that can reach the
+    // server refuses an expired ticket as before: the controller has to poll again.
+    let mut grace = false;
+    if clock.now > t.exp.saturating_add(clock.skew) {
+        let in_grace = known_epoch > 0
+            && t.epoch == known_epoch
+            && clock.last_policy_ts <= t.exp
+            && clock.now <= t.exp.saturating_add(clock.grace_cap);
+        if !in_grace {
+            return Err(invalid(EXPIRED));
+        }
+        grace = true;
+    }
     if t.ctl != controller_id {
         return Err(invalid("the authorization was issued to another computer"));
     }
@@ -249,6 +367,7 @@ pub fn check(
         user: t.user,
         admin: t.admin,
         permissions: t.perm,
+        grace,
     }))
 }
 
@@ -262,7 +381,7 @@ pub fn authorize(ticket: &str, sig: &[u8], controller_id: &str, challenge: &str)
         return Err(Refusal::Invalid("this computer has no management key to check the authorization with".to_owned()));
     };
     let epoch = Config::get_option(OPTION_CONTROL_EPOCH).trim().parse::<u64>().unwrap_or(0);
-    check(ticket, sig, controller_id, &Config::get_id(), challenge, &mgmt_pk, epoch, now())
+    check_with(ticket, sig, controller_id, &Config::get_id(), challenge, &mgmt_pk, epoch, ticket_clock())
 }
 
 /// Does this machine refuse sessions without a valid ticket?
@@ -418,6 +537,15 @@ pub fn merge_strict(a: u64, b: u64) -> u64 {
 
 pub fn log_grant(controller_id: &str, grant: &Option<Grant>) {
     match grant {
+        Some(g) if g.grace => log::warn!(
+            "session authorization: {} as user '{}'{} with permissions {:#x} -- EXPIRED ticket \
+             honoured under the outage grace: this computer has not reached the management \
+             server since the ticket ran out, and its authorization epoch is unchanged",
+            controller_id,
+            g.user,
+            if g.admin { " (admin)" } else { "" },
+            g.permissions
+        ),
         Some(g) => log::info!(
             "session authorization: {} as user '{}'{} with permissions {:#x}",
             controller_id,
@@ -772,6 +900,73 @@ mod tests {
         let raw = issue(&f.ticket, &f.mgmt.1);
         let sig = present(&f, &raw, "123", "c9");
         assert!(check(&raw, &sig, "480170882", "123", "c9", &f.mgmt.0, 0, 2_000).unwrap().is_some());
+    }
+
+    fn clock(now: u64, last_policy_ts: u64) -> TicketClock {
+        TicketClock {
+            now,
+            skew: CLOCK_SKEW_SECS,
+            last_policy_ts,
+            grace_cap: GRACE_CAP_SECS,
+        }
+    }
+
+    #[test]
+    fn an_expired_ticket_is_honoured_only_while_the_target_is_cut_off_from_the_server() {
+        let f = fixture(); // exp 9_000, epoch 500
+        let raw = issue(&f.ticket, &f.mgmt.1);
+        let sig = present(&f, &raw, "352069946", "c1");
+        let ck = |epoch: u64, c: TicketClock| check_with(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, epoch, c);
+        let late = 9_000 + CLOCK_SKEW_SECS + 3_600; // an hour past expiry
+        // In grace: same epoch, last accepted policy before the expiry.
+        let g = ck(500, clock(late, 8_500)).unwrap().unwrap();
+        assert!(g.grace, "honoured under the grace and marked so");
+        assert_eq!(g.permissions, 1 << 4);
+        // Never polled in this process / disk copy older: still in grace.
+        assert!(ck(500, clock(late, 0)).unwrap().unwrap().grace);
+        // The target accepted a policy AFTER the ticket ran out: it can reach the server,
+        // the controller must poll again.
+        assert!(matches!(ck(500, clock(late, 9_100)), Err(Refusal::Invalid(_))));
+        // The epoch moved (a revocation the target learned): refused, also inside grace.
+        assert!(ck(501, clock(late, 8_500)).is_err());
+        // A ticket from an epoch the target does not know (older or newer) is not graced.
+        assert!(ck(499, clock(late, 8_500)).is_err());
+        // A target that never learned an epoch grants no grace.
+        assert!(ck(0, clock(late, 0)).is_err());
+        // Past the cap: refused.
+        assert!(ck(500, clock(9_000 + GRACE_CAP_SECS + 1, 8_500)).is_err());
+        // No grace configured (strict): refused.
+        assert!(check(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 500, late).is_err());
+        // Inside the normal window nothing is marked as grace.
+        assert!(!ck(500, clock(2_000, 9_100)).unwrap().unwrap().grace);
+        // The grace never lifts the other checks: wrong challenge, wrong controller.
+        let mut c = clock(late, 8_500);
+        assert!(check_with(&raw, &sig, "480170882", "352069946", "c2", &f.mgmt.0, 500, c).is_err());
+        assert!(check_with(&raw, &sig, "999999999", "352069946", "c1", &f.mgmt.0, 500, c).is_err());
+        c.grace_cap = 0;
+        assert!(check_with(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 500, c).is_err());
+    }
+
+    #[test]
+    fn the_clock_window_follows_the_servers_tolerance() {
+        assert_eq!(skew_from_option(""), CLOCK_SKEW_SECS);
+        assert_eq!(skew_from_option("garbage"), CLOCK_SKEW_SECS);
+        assert_eq!(skew_from_option("60"), CLOCK_SKEW_SECS, "never below the old floor");
+        assert_eq!(skew_from_option("900"), 900);
+        assert_eq!(skew_from_option("999999"), MAX_CLOCK_SKEW_SECS, "capped like the server caps it");
+        let f = fixture(); // iat 1_000, exp 9_000
+        let raw = issue(&f.ticket, &f.mgmt.1);
+        let sig = present(&f, &raw, "352069946", "c1");
+        let at = |now: u64, skew: u64| {
+            let c = TicketClock { now, skew, last_policy_ts: u64::MAX, grace_cap: 0 };
+            check_with(&raw, &sig, "480170882", "352069946", "c1", &f.mgmt.0, 500, c)
+        };
+        // A target 10 min slow: the ticket looks issued in its future.
+        assert!(at(1_000 - 600, CLOCK_SKEW_SECS).is_err());
+        assert!(at(1_000 - 600, 900).unwrap().is_some());
+        // A target 10 min fast: the ticket looks expired.
+        assert!(at(9_000 + 600, CLOCK_SKEW_SECS).is_err());
+        assert!(at(9_000 + 600, 900).unwrap().is_some());
     }
 
     #[test]

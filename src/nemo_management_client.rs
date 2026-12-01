@@ -405,6 +405,15 @@ fn policy_issued_ts_high_water() -> u64 {
     issued_ts_tracker().high_water(persisted)
 }
 
+/// 1.4.28: server time (issued_ts) of the newest policy this machine ACCEPTED, 0 = none --
+/// the outage grace for control tickets (nemo_control::TicketClock) ends as soon as this
+/// passes a ticket's expiry. In this process it advances on every accepted poll; after a
+/// restart it is the disk copy until the first poll lands (a revocation learned before the
+/// restart moved the persisted epoch, which the grace also requires to be unchanged).
+pub(crate) fn last_accepted_policy_ts() -> u64 {
+    policy_issued_ts_high_water()
+}
+
 /// Digest of everything an accepted response carries except its issue time: every option
 /// VALUE (secrets too -- this never leaves memory), `allow_user_override` and
 /// `terminate_sessions_before`. Independent of the HashMap's iteration order.

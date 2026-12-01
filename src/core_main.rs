@@ -771,9 +771,37 @@ pub fn core_main() -> Option<Vec<String>> {
                     .unwrap_or(30);
                 std::process::exit(nemo_provision_service(&texts, std::time::Duration::from_secs(wait)));
             }
+            // 1.4.28 (Ubuntu lab): an installed Linux client imported as root wrote only
+            // root's config, while the logged-in user's `rustdesk --server` -- the process
+            // that polls and takes the sessions -- kept its own config until the service
+            // restarted: the dashboard showed "server key only". Read every value once
+            // (stdin reads only once), apply it here as before, then push it into the
+            // running --server too (nemo_linux_provision_running_service).
+            #[cfg(target_os = "linux")]
+            let linux_push = crate::platform::is_installed() && is_root();
+            #[cfg(not(target_os = "linux"))]
+            let linux_push = false;
+            let mut texts: Vec<String> = Vec::new();
+            if linux_push {
+                for (i, value) in values.iter().enumerate() {
+                    match crate::nemo_setup::read_setup_arg(value) {
+                        Ok(text) => texts.push(text),
+                        Err(err) => {
+                            println!("--import-setup #{}: {}", i + 1, err);
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            }
+            let items: &Vec<String> = if linux_push { &texts } else { &values };
             let mut failed = false;
-            for arg in &values {
-                match crate::nemo_setup::import_setup(arg) {
+            for arg in items {
+                let imported = if linux_push {
+                    crate::nemo_setup::import_setup_text(arg)
+                } else {
+                    crate::nemo_setup::import_setup(arg)
+                };
+                match imported {
                     Ok(outcome) => {
                         if outcome.applied.is_empty() {
                             println!(
@@ -806,6 +834,10 @@ pub fn core_main() -> Option<Vec<String>> {
             }
             if failed {
                 std::process::exit(1);
+            }
+            #[cfg(target_os = "linux")]
+            if linux_push {
+                std::process::exit(nemo_linux_provision_running_service(&texts));
             }
             return None;
         } else if args[0] == "--option" {
@@ -1326,7 +1358,7 @@ fn is_root() -> bool {
 /// read -- into the RUNNING service, then read its options back and verify every value
 /// stuck. Prints what changed, never a secret. Exit code: 0 provisioned, 1 the service did
 /// not take it (or did not answer), 2 unusable input.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn nemo_provision_service(texts: &[String], wait: std::time::Duration) -> i32 {
     let mut values: Vec<(String, String)> = Vec::new();
     for (i, text) in texts.iter().enumerate() {
@@ -1372,6 +1404,39 @@ fn nemo_provision_service(texts: &[String], wait: std::time::Duration) -> i32 {
             log::error!("unattended provisioning failed: {}", err);
             1
         }
+    }
+}
+
+/// 1.4.28: after a root `--import-setup` on an installed Linux client (root's own config
+/// is written already), make the RUNNING service use it. First the same IPC push as on
+/// Windows: `--import-setup` runs in the root -> user main-IPC scope (core_main
+/// is_user_main_ipc_scope_cli_command), so the push reaches the logged-in user's
+/// `--server`, which polls and takes the sessions, and is verified there. If no --server
+/// answers or it did not take the values, restart the service: at start it copies root's
+/// config to the user's -- a restart is only the fallback because it ends open sessions.
+/// Exit code like nemo_provision_service; never prints a secret.
+#[cfg(target_os = "linux")]
+fn nemo_linux_provision_running_service(texts: &[String]) -> i32 {
+    let code = nemo_provision_service(texts, std::time::Duration::from_secs(10));
+    if code != 1 {
+        return code; // 0 = verified in the running service, 2 = unusable input
+    }
+    let restarted = std::process::Command::new("systemctl")
+        .args(["try-restart", "rustdesk"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if restarted {
+        println!(
+            "Restarted the TBFDesk service (systemctl try-restart rustdesk): it takes these settings from root's configuration as it starts."
+        );
+        log::info!("unattended provisioning: running --server did not take the values; service restarted");
+        0
+    } else {
+        println!(
+            "NOT applied to the running TBFDesk service, and it could not be restarted: run `sudo systemctl restart rustdesk` (or reboot) so it reads the new settings."
+        );
+        1
     }
 }
 
