@@ -386,30 +386,23 @@ impl Client {
         }
         check_nemo_outbound_policy(peer)?;
         // to-do: remember the port for each peer, so that we can retry easier
-        if hbb_common::is_ip_str(peer) {
+        // TBFDesk 1.4.28: a TYPED address (bare IP or host:port) went out as a raw TCP
+        // stream -- no key exchange on the controller side at all. A real TBFDesk peer
+        // refuses that (no key exchange -> server.rs refusal), but a rogue host at that
+        // address got the login in plaintext and could relay the password hash to the real
+        // machine. Now the peer must prove a server-anchored key (nemo-peer-keys) for the id
+        // it claims, and the session is encrypted; under the default policy
+        // (nemo-require-encrypted-session) anything else is refused before a login is sent.
+        if hbb_common::is_ip_str(peer) || hbb_common::is_domain_port_str(peer) {
+            let addr = if hbb_common::is_ip_str(peer) {
+                check_port(peer, RELAY_PORT + 1)
+            } else {
+                peer.to_owned()
+            };
+            let mut conn = connect_tcp_local(addr, None, CONNECT_TIMEOUT).await?;
+            let pk = Self::secure_connection_typed_address(&mut conn).await?;
             return Ok((
-                (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
-                (0, "".to_owned()),
-                false,
-            ));
-        }
-        // Allow connect to {domain}:{port}
-        if hbb_common::is_domain_port_str(peer) {
-            return Ok((
-                (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
+                (conn, true, pk, None, "TCP"),
                 (0, "".to_owned()),
                 false,
             ));
@@ -1322,6 +1315,44 @@ impl Client {
             bail!("Encrypted session required by TBF policy, but encryption was not established");
         }
         Ok(option_pk)
+    }
+
+    /// TBFDesk 1.4.28: the handshake for an address the user TYPED (no id requested, so
+    /// there is nothing to bind the proven id to): the peer's self-signed SignedId must
+    /// verify against the server-anchored key of the id it claims, or the connection is
+    /// refused before anything is sent. Some(pk) = encrypted. None only when the policy
+    /// explicitly allows plaintext (nemo-require-encrypted-session = N): the old raw stream.
+    async fn secure_connection_typed_address(conn: &mut Stream) -> ResultType<Option<Vec<u8>>> {
+        if !crate::common::nemo_require_encrypted_session() {
+            // Explicit policy "N": the old raw stream, untouched.
+            return Ok(None);
+        }
+        let bytes = match timeout(READ_TIMEOUT, conn.next()).await? {
+            Some(res) => res?,
+            None => bail!("The address closed the connection without a TBFDesk handshake"),
+        };
+        let Some(message::Union::SignedId(si)) =
+            Message::parse_from_bytes(&bytes).ok().and_then(|m| m.union)
+        else {
+            bail!("The address answered, but not with a TBFDesk handshake; connect by the computer's ID instead");
+        };
+        let Some(sign_pk) = crate::common::nemo_anchored_key_for_signed_id(&si.id) else {
+            bail!("Encrypted session required by TBF policy: the computer at this address is not one your TBFDesk server vouches for; connect by its ID instead");
+        };
+        let Ok((id, their_pk_b)) = decode_id_pk(&si.id, &sign_pk) else {
+            bail!("Encrypted session required by TBF policy: the computer at this address failed the key check (possible MITM)");
+        };
+        log::info!("typed address: peer proved the server-anchored key of id {id}; session encrypted");
+        let (asymmetric_value, symmetric_value, secret) = create_symmetric_key_msg(their_pk_b);
+        let mut msg_out = Message::new();
+        msg_out.set_public_key(PublicKey {
+            asymmetric_value,
+            symmetric_value,
+            ..Default::default()
+        });
+        timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
+        conn.set_key(secret);
+        Ok(Some(sign_pk.0.to_vec()))
     }
 
     // B: establish an encrypted session on a DIRECT-IP connection (no rendezvous broker)
