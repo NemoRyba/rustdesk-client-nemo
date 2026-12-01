@@ -2615,12 +2615,19 @@ impl Connection {
                         self.send_permission(permission, now).await;
                     }
                 }
-                self.post_conn_audit(json!({
+                // 1.4.28: a login admitted on an EXPIRED ticket under the outage grace says
+                // so in the session audit (and log_grant logs it as a warning).
+                let mut audit = json!({
                     "action": "authorized",
                     "user": grant.user,
                     "admin": grant.admin,
                     "path": self.path,
-                }));
+                });
+                if grant.grace {
+                    audit["outage_grace"] = json!(true);
+                    audit["note"] = json!("expired ticket honoured: this computer could not reach the management server");
+                }
+                self.post_conn_audit(audit);
                 true
             }
             Ok(None) if !required => true,

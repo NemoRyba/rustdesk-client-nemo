@@ -405,13 +405,113 @@ fn policy_issued_ts_high_water() -> u64 {
     issued_ts_tracker().high_water(persisted)
 }
 
-/// 1.4.28: server time (issued_ts) of the newest policy this machine ACCEPTED, 0 = none --
-/// the outage grace for control tickets (nemo_control::TicketClock) ends as soon as this
-/// passes a ticket's expiry. In this process it advances on every accepted poll; after a
-/// restart it is the disk copy until the first poll lands (a revocation learned before the
-/// restart moved the persisted epoch, which the grace also requires to be unchanged).
-pub(crate) fn last_accepted_policy_ts() -> u64 {
-    policy_issued_ts_high_water()
+// ---- 1.4.28 outage grace for control tickets (nemo_control::TicketClock) ----------------
+//
+// A target may honour an expired ticket only while it is itself cut off from the server.
+// Two facts feed that decision:
+// - ServerContact (memory, this process): did a poll get ANY HTTP answer? Grace is possible
+//   only after this process made at least one poll attempt and the LATEST attempt got no
+//   answer at all (network / TLS level). Any answer -- 200, 403, a refusal -- ends it, and so
+//   does a poll that was skipped before a request went out. Before the first attempt (a
+//   fresh --server) a target is strict.
+// - The last server contact: server time (issued_ts) of the newest ACCEPTED policy, with the
+//   local time it arrived. Persisted on its own (LocalConfig, per OS user of the --server,
+//   never synced or overwritten by a window save) and only when it advanced >= 300 s, so it
+//   is not one write per 30 s poll. Grace ends once this passes the ticket's expiry; the cap
+//   is measured in server time from it (server now ~ server ts + local time since).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ServerContact {
+    /// This process attempted at least one poll.
+    pub attempted: bool,
+    /// The latest attempt got no HTTP answer.
+    pub unreachable: bool,
+}
+
+impl ServerContact {
+    /// A poll starts (also one that is skipped before any request: that is no evidence of
+    /// an outage, so it ends a grace too).
+    fn on_attempt(&mut self) {
+        self.attempted = true;
+        self.unreachable = false;
+    }
+    /// The request got no HTTP answer at all.
+    fn on_no_answer(&mut self) {
+        self.unreachable = true;
+    }
+    /// May an expired ticket be honoured at all right now?
+    pub(crate) fn grace_possible(&self, polling_enabled: bool) -> bool {
+        polling_enabled && self.attempted && self.unreachable
+    }
+}
+
+static SERVER_CONTACT: Mutex<ServerContact> = Mutex::new(ServerContact {
+    attempted: false,
+    unreachable: false,
+});
+
+fn server_contact() -> MutexGuard<'static, ServerContact> {
+    SERVER_CONTACT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// LocalConfig key: "<server ts>:<local ts>" of the last accepted policy.
+const LOCAL_LAST_SERVER_CONTACT: &str = "nemo-last-server-contact";
+/// Persist the stamp only when it advanced at least this far.
+const LAST_CONTACT_PERSIST_STEP_SECS: u64 = 300;
+
+/// (server ts, local ts) of the last accepted policy in this process.
+static LAST_CONTACT: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+fn parse_contact(raw: &str) -> (u64, u64) {
+    let mut it = raw.trim().splitn(2, ':');
+    let s = it.next().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+    let l = it.next().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+    (s, l)
+}
+
+/// Record an ACCEPTED policy as server contact.
+fn note_server_contact(server_ts: u64, local_ts: u64) {
+    {
+        let mut last = LAST_CONTACT.lock().unwrap_or_else(|e| e.into_inner());
+        if server_ts >= last.0 {
+            *last = (server_ts, local_ts);
+        }
+    }
+    let persisted = parse_contact(&LocalConfig::get_option(LOCAL_LAST_SERVER_CONTACT));
+    if persisted.0 == 0 || server_ts >= persisted.0.saturating_add(LAST_CONTACT_PERSIST_STEP_SECS) {
+        LocalConfig::set_option(
+            LOCAL_LAST_SERVER_CONTACT.to_owned(),
+            format!("{server_ts}:{local_ts}"),
+        );
+    }
+}
+
+/// The newer of the in-memory and the persisted contact.
+fn last_server_contact() -> (u64, u64) {
+    let mem = *LAST_CONTACT.lock().unwrap_or_else(|e| e.into_inner());
+    let disk = parse_contact(&LocalConfig::get_option(LOCAL_LAST_SERVER_CONTACT));
+    if mem.0 >= disk.0 {
+        mem
+    } else {
+        disk
+    }
+}
+
+/// Server time now, estimated from a contact: its server ts plus the local time since.
+pub(crate) fn estimate_server_now(contact: (u64, u64), local_now: u64) -> u64 {
+    let (server_ts, local_ts) = contact;
+    if server_ts == 0 {
+        return local_now;
+    }
+    server_ts.saturating_add(local_now.saturating_sub(local_ts))
+}
+
+/// The grace facts for nemo_control: (last server contact in server time, server time now,
+/// whether a grace is possible at all).
+pub(crate) fn grace_facts(local_now: u64) -> (u64, u64, bool) {
+    let contact = last_server_contact();
+    let possible = server_contact().grace_possible(management_enabled());
+    (contact.0, estimate_server_now(contact, local_now), possible)
 }
 
 /// Digest of everything an accepted response carries except its issue time: every option
@@ -910,6 +1010,9 @@ fn remember_user_policy(source: &str, name: &str, user: &str) {
 }
 
 fn sync_policy() -> ResultType<()> {
+    // 1.4.28 outage grace: every poll counts as an attempt; only "no HTTP answer" below
+    // marks the server as unreachable.
+    server_contact().on_attempt();
     let server = Config::get_option(OPTION_NEMO_MANAGEMENT_SERVER);
     let public_key = Config::get_option(OPTION_NEMO_MANAGEMENT_PUBLIC_KEY);
     let id = Config::get_id();
@@ -1006,12 +1109,18 @@ fn sync_policy() -> ResultType<()> {
         "Content-Type": "application/json"
     })
     .to_string();
-    let raw = crate::common::http_request_sync(
+    let raw = match crate::common::http_request_sync(
         policy_url(&server),
         "post".to_owned(),
         Some(body),
         headers,
-    )?;
+    ) {
+        Ok(raw) => raw,
+        Err(err) => {
+            server_contact().on_no_answer();
+            return Err(err);
+        }
+    };
     let http: HttpResponse = serde_json::from_str(&raw)?;
     if http.status_code != 200 {
         let server_msg = http_error_message(&http.body);
@@ -1153,6 +1262,7 @@ fn sync_policy() -> ResultType<()> {
     let content = policy_content_digest(&payload.policy, payload.terminate_sessions_before);
     let persisted = persisted_policy_issued_ts();
     let persist = issued_ts_tracker().accept(payload.issued_ts, content, persisted);
+    note_server_contact(payload.issued_ts, now);
     if let Some(ts) = persist {
         Config::set_option(OPTION_NEMO_POLICY_ISSUED_TS.to_owned(), ts.to_string());
     }
@@ -2198,5 +2308,47 @@ mod config_churn_tests {
         // ...and the next poll with that content does not write either.
         assert!(!accept(&mut t, &mut disk, t0 + 30, &changed, 0));
         assert_eq!(disk, t0);
+    }
+}
+
+#[cfg(test)]
+mod outage_grace_tests {
+    use super::{estimate_server_now, parse_contact, ServerContact};
+
+    #[test]
+    fn grace_needs_polling_on_and_a_latest_attempt_without_any_answer() {
+        // A fresh process (an old persisted stamp changes nothing): strict until it polled.
+        let mut c = ServerContact::default();
+        assert!(!c.grace_possible(true), "no attempt yet -> strict");
+        // The poll got no HTTP answer: grace possible -- only while polling is on.
+        c.on_attempt();
+        c.on_no_answer();
+        assert!(c.grace_possible(true));
+        assert!(!c.grace_possible(false), "polling switched off -> strict");
+        // The next poll gets an answer -- 200 or a 403 refusal alike: on_attempt with no
+        // on_no_answer -> grace over.
+        c.on_attempt();
+        assert!(!c.grace_possible(true), "any HTTP answer ends the grace");
+        // Unreachable again -> possible again.
+        c.on_attempt();
+        c.on_no_answer();
+        assert!(c.grace_possible(true));
+        // A poll skipped before any request is no evidence of an outage: ends it too.
+        c.on_attempt();
+        assert!(!c.grace_possible(true));
+    }
+
+    #[test]
+    fn server_time_is_estimated_from_the_last_contact() {
+        assert_eq!(parse_contact("1000:2000"), (1000, 2000));
+        assert_eq!(parse_contact(""), (0, 0));
+        assert_eq!(parse_contact("garbage"), (0, 0));
+        assert_eq!(parse_contact("1000"), (1000, 0));
+        // An hour of local time since the contact = an hour of server time.
+        assert_eq!(estimate_server_now((1_000, 50_000), 53_600), 4_600);
+        // A local clock that went back: no negative elapsed time.
+        assert_eq!(estimate_server_now((1_000, 50_000), 40_000), 1_000);
+        // No contact at all: the local clock is all there is.
+        assert_eq!(estimate_server_now((0, 0), 77), 77);
     }
 }
