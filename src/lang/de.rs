@@ -902,6 +902,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("nemo_policy_claim_pending", "Ihr Administrator hat den Geräteschlüssel dieses Computers noch nicht bestätigt (Freigabe im Dashboard)."),
         ("nemo_policy_claim_denied", "Ihr Administrator hat den Geräteschlüssel dieses Computers abgelehnt. Bitte eine neue Einrichtungszeichenfolge anfordern."),
         ("nemo_policy_key_refused", "Der Server akzeptiert den Geräteschlüssel dieses Computers nicht (im Dashboard ersetzt oder gelöscht). Bitte die aktuelle Einrichtungszeichenfolge importieren."),
+        ("nemo_policy_removed", "Dieser Computer wurde von Ihrem Administrator aus TBFDesk entfernt. Importieren Sie eine neue Einrichtungszeichenfolge, um ihn wieder zu verwenden."),
+        ("This computer was removed from TBFDesk by your administrator. Import a new setup string to use it again.", "Dieser Computer wurde von Ihrem Administrator aus TBFDesk entfernt. Importieren Sie eine neue Einrichtungszeichenfolge, um ihn wieder zu verwenden."),
+        ("This computer was removed from TBFDesk", "Dieser Computer wurde aus TBFDesk entfernt"),
         // Policy source line (flutter/lib/common/nemo_policy.dart): where the applied policy comes from.
         ("Policy", "Richtlinie"),
         ("own device settings", "eigene Geräteeinstellungen"),

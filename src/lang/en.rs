@@ -313,6 +313,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("nemo_policy_claim_pending", "your administrator has not confirmed this computer's device key yet (Approve in the dashboard)."),
         ("nemo_policy_claim_denied", "your administrator denied this computer's device key. Ask for a new setup string."),
         ("nemo_policy_key_refused", "the server does not accept this computer's device key (replaced or deleted in the dashboard). Import the current setup string."),
+        ("nemo_policy_removed", "This computer was removed from TBFDesk by your administrator. Import a new setup string to use it again."),
         ("View all displays", "View all displays"),
         ("nemo_mode_single_tip", "Show one display"),
         ("nemo_mode_all_tip", "Show all displays in this window"),

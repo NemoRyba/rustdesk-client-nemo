@@ -1470,17 +1470,21 @@ impl Connection {
         );
     }
 
-    fn post_conn_audit(&self, v: Value) {
-        if self.server_audit_conn.is_empty() {
-            return;
-        }
-        let url = self.server_audit_conn.clone();
+    fn conn_audit_value(&self, v: Value) -> Value {
         let mut v = v;
         v["id"] = json!(Config::get_id());
         v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
         v["conn_id"] = json!(self.inner.id);
         v["session_id"] = json!(self.lr.session_id);
-        allow_err!(self.tx_post_seq.send((url, v)));
+        v
+    }
+
+    fn post_conn_audit(&self, v: Value) {
+        if self.server_audit_conn.is_empty() {
+            return;
+        }
+        let url = self.server_audit_conn.clone();
+        allow_err!(self.tx_post_seq.send((url, self.conn_audit_value(v))));
     }
 
     fn get_files_for_audit(job_type: fs::JobType, mut files: Vec<FileEntry>) -> Vec<(String, i64)> {
@@ -2626,6 +2630,10 @@ impl Connection {
                 if grant.grace {
                     audit["outage_grace"] = json!(true);
                     audit["note"] = json!("expired ticket honoured: this computer could not reach the management server");
+                    // The audit post below cannot reach the server either (that is the
+                    // grace): keep it and report it after the next accepted poll.
+                    #[cfg(feature = "nemo-management-client")]
+                    crate::nemo_management_client::queue_grace_audit(self.conn_audit_value(audit.clone()));
                 }
                 self.post_conn_audit(audit);
                 true

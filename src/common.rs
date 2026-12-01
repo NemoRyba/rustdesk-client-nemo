@@ -3001,6 +3001,9 @@ pub fn nemo_device_key_present() -> bool {
 pub const NEMO_CLAIM_NONE: &str = "";
 pub const NEMO_CLAIM_PENDING: &str = "pending";
 pub const NEMO_CLAIM_DENIED: &str = "denied";
+/// 1.4.28: the server sent a SIGNED notice that this machine was removed from the fleet
+/// (nemo_management_client::verify_removed_notice). The gate shows the provisioning card.
+pub const NEMO_CLAIM_REMOVED: &str = "removed";
 static NEMO_CLAIM_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 pub fn nemo_set_claim_status(status: &str) {
@@ -3013,7 +3016,7 @@ pub fn nemo_set_claim_status(status: &str) {
     }
 }
 
-/// "" (nothing to report), "pending" (waiting for the operator) or "denied".
+/// "" (nothing to report), "pending" (waiting for the operator), "denied" or "removed".
 pub fn nemo_claim_status() -> String {
     NEMO_CLAIM_STATUS
         .lock()

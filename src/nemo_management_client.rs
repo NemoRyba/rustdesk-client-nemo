@@ -408,31 +408,37 @@ fn policy_issued_ts_high_water() -> u64 {
 // ---- 1.4.28 outage grace for control tickets (nemo_control::TicketClock) ----------------
 //
 // A target may honour an expired ticket only while it is itself cut off from the server.
-// Two facts feed that decision:
-// - ServerContact (memory, this process): did a poll get ANY HTTP answer? Grace is possible
-//   only after this process made at least one poll attempt and the LATEST attempt got no
-//   answer at all (network / TLS level). Any answer -- 200, 403, a refusal -- ends it, and so
-//   does a poll that was skipped before a request went out. Before the first attempt (a
-//   fresh --server) a target is strict.
-// - The last server contact: server time (issued_ts) of the newest ACCEPTED policy, with the
-//   local time it arrived. Persisted on its own (LocalConfig, per OS user of the --server,
-//   never synced or overwritten by a window save) and only when it advanced >= 300 s, so it
-//   is not one write per 30 s poll. Grace ends once this passes the ticket's expiry; the cap
-//   is measured in server time from it (server now ~ server ts + local time since).
+// - ServerContact (memory, this process): grace is possible only after this process made at
+//   least one poll attempt and the latest COMPLETED attempt got no HTTP answer at all
+//   (network / TLS level). Any answer -- 200, 403, a refusal -- ends it, and so does a poll
+//   skipped before a request went out; a poll still in flight changes nothing (review F4).
+//   Before the first attempt (a fresh --server) a target is strict.
+// - The last server contact: server time (issued_ts) of the newest ACCEPTED policy with the
+//   local time it arrived. In its own small file per process ROLE (review F1: never
+//   LocalConfig, which the window and the --server share on Linux and each rewrite
+//   wholesale), written only when it advanced >= 300 s. Grace ends once max(contact,
+//   policy high-water) passes the ticket's expiry; the cap is measured in server time.
+// The same contact drives the 7-day expiry of cached ENABLERS (expire_cached_enablers).
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ServerContact {
     /// This process attempted at least one poll.
     pub attempted: bool,
-    /// The latest attempt got no HTTP answer.
+    /// The latest completed attempt got no HTTP answer.
     pub unreachable: bool,
 }
 
 impl ServerContact {
-    /// A poll starts (also one that is skipped before any request: that is no evidence of
-    /// an outage, so it ends a grace too).
+    /// A poll starts. Leaves `unreachable` alone: a request in flight is no news.
     fn on_attempt(&mut self) {
         self.attempted = true;
+    }
+    /// The server answered (any HTTP status).
+    fn on_answer(&mut self) {
+        self.unreachable = false;
+    }
+    /// The poll was skipped before a request went out: no evidence of an outage.
+    fn on_skipped(&mut self) {
         self.unreachable = false;
     }
     /// The request got no HTTP answer at all.
@@ -454,19 +460,77 @@ fn server_contact() -> MutexGuard<'static, ServerContact> {
     SERVER_CONTACT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// LocalConfig key: "<server ts>:<local ts>" of the last accepted policy.
-const LOCAL_LAST_SERVER_CONTACT: &str = "nemo-last-server-contact";
+/// One poll's outcome for ServerContact: answered / no answer, or (dropped undecided) skipped.
+struct PollOutcome {
+    decided: bool,
+}
+
+impl PollOutcome {
+    fn start() -> Self {
+        server_contact().on_attempt();
+        Self { decided: false }
+    }
+    fn answered(&mut self) {
+        self.decided = true;
+        server_contact().on_answer();
+    }
+    fn no_answer(&mut self) {
+        self.decided = true;
+        server_contact().on_no_answer();
+    }
+}
+
+impl Drop for PollOutcome {
+    fn drop(&mut self) {
+        if !self.decided {
+            server_contact().on_skipped();
+        }
+    }
+}
+
 /// Persist the stamp only when it advanced at least this far.
 const LAST_CONTACT_PERSIST_STEP_SECS: u64 = 300;
+/// The 7-day limit for the outage grace AND for cached enablers (server time).
+pub(crate) const CONTACT_TTL_SECS: u64 = 7 * 24 * 3600;
 
 /// (server ts, local ts) of the last accepted policy in this process.
 static LAST_CONTACT: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// The process that checks tickets (the --server; the app itself on Android) and every
+/// other process (the window) keep separate stamps, so no process rewrites another's.
+fn contact_role() -> &'static str {
+    if crate::common::is_server() || cfg!(target_os = "android") {
+        "server"
+    } else {
+        "ui"
+    }
+}
+
+fn contact_file() -> std::path::PathBuf {
+    Config::path(format!("nemo-server-contact-{}", contact_role()))
+}
+
+/// Write a small file next to the config, atomically (tmp + rename).
+fn write_small_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
 
 fn parse_contact(raw: &str) -> (u64, u64) {
     let mut it = raw.trim().splitn(2, ':');
     let s = it.next().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
     let l = it.next().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
     (s, l)
+}
+
+fn read_contact_file() -> (u64, u64) {
+    std::fs::read_to_string(contact_file())
+        .map(|t| parse_contact(&t))
+        .unwrap_or((0, 0))
 }
 
 /// Record an ACCEPTED policy as server contact.
@@ -477,19 +541,35 @@ fn note_server_contact(server_ts: u64, local_ts: u64) {
             *last = (server_ts, local_ts);
         }
     }
-    let persisted = parse_contact(&LocalConfig::get_option(LOCAL_LAST_SERVER_CONTACT));
+    let persisted = read_contact_file();
     if persisted.0 == 0 || server_ts >= persisted.0.saturating_add(LAST_CONTACT_PERSIST_STEP_SECS) {
-        LocalConfig::set_option(
-            LOCAL_LAST_SERVER_CONTACT.to_owned(),
-            format!("{server_ts}:{local_ts}"),
-        );
+        if let Err(err) = write_small_file(&contact_file(), &format!("{server_ts}:{local_ts}")) {
+            log::warn!("Nemo management: could not store the last server contact: {}", err);
+        }
     }
 }
 
-/// The newer of the in-memory and the persisted contact.
-fn last_server_contact() -> (u64, u64) {
-    let mem = *LAST_CONTACT.lock().unwrap_or_else(|e| e.into_inner());
-    let disk = parse_contact(&LocalConfig::get_option(LOCAL_LAST_SERVER_CONTACT));
+/// Review F3: a stamp dated (server or local time) more than the clock tolerance ahead of
+/// this machine's clock is not believed -- a future local time would freeze the elapsed
+/// time and with it the grace cap and the enabler expiry.
+fn sane_contact(contact: (u64, u64), local_now: u64, tolerance: u64) -> (u64, u64) {
+    let limit = local_now.saturating_add(tolerance);
+    if contact.0 > limit || contact.1 > limit {
+        (0, 0)
+    } else {
+        contact
+    }
+}
+
+fn contact_tolerance() -> u64 {
+    server_clock_tolerance().unwrap_or(300).clamp(300, 3600)
+}
+
+/// The newer of the in-memory and this role's persisted contact, sane ones only.
+fn last_server_contact(local_now: u64) -> (u64, u64) {
+    let tol = contact_tolerance();
+    let mem = sane_contact(*LAST_CONTACT.lock().unwrap_or_else(|e| e.into_inner()), local_now, tol);
+    let disk = sane_contact(read_contact_file(), local_now, tol);
     if mem.0 >= disk.0 {
         mem
     } else {
@@ -500,18 +580,125 @@ fn last_server_contact() -> (u64, u64) {
 /// Server time now, estimated from a contact: its server ts plus the local time since.
 pub(crate) fn estimate_server_now(contact: (u64, u64), local_now: u64) -> u64 {
     let (server_ts, local_ts) = contact;
-    if server_ts == 0 {
+    if server_ts == 0 || local_ts == 0 {
         return local_now;
     }
     server_ts.saturating_add(local_now.saturating_sub(local_ts))
 }
 
+/// (server time of the last contact, server time now): the contact stamp, but never older
+/// than the persisted policy high-water (review F3: a missing stamp must not read as
+/// "no contact since the epoch").
+fn contact_times(local_now: u64) -> (u64, u64) {
+    let contact = last_server_contact(local_now);
+    let last = contact.0.max(policy_issued_ts_high_water());
+    (last, estimate_server_now(contact, local_now))
+}
+
 /// The grace facts for nemo_control: (last server contact in server time, server time now,
-/// whether a grace is possible at all).
+/// whether a grace is possible at all -- never without any known contact).
 pub(crate) fn grace_facts(local_now: u64) -> (u64, u64, bool) {
-    let contact = last_server_contact();
-    let possible = server_contact().grace_possible(management_enabled());
-    (contact.0, estimate_server_now(contact, local_now), possible)
+    let (last, server_now) = contact_times(local_now);
+    let possible = grace_allowed(last, *server_contact(), management_enabled());
+    (last, server_now, possible)
+}
+
+/// Pure: a grace needs a known last contact (review F3) and the contact state's yes.
+fn grace_allowed(last: u64, contact: ServerContact, polling_enabled: bool) -> bool {
+    last > 0 && contact.grace_possible(polling_enabled)
+}
+
+// ---- review F2: logins admitted under the grace are reported once the server is back -----
+//
+// The session audit of a graced login cannot be delivered (the api host just gave no
+// answer, that is what the grace means). Kept in a bounded list next to the config by the
+// --server that admitted it, and posted after the next accepted poll.
+
+const GRACE_AUDIT_MAX: usize = 50;
+static GRACE_AUDIT_LOCK: Mutex<()> = Mutex::new(());
+static GRACE_AUDIT_DELIVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn grace_audit_file() -> std::path::PathBuf {
+    Config::path("nemo-grace-logins.json")
+}
+
+fn read_grace_audits() -> Vec<serde_json::Value> {
+    std::fs::read_to_string(grace_audit_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn write_grace_audits(list: &[serde_json::Value]) {
+    let path = grace_audit_file();
+    if list.is_empty() {
+        std::fs::remove_file(&path).ok();
+        return;
+    }
+    if let Ok(text) = serde_json::to_string(list) {
+        if let Err(err) = write_small_file(&path, &text) {
+            log::warn!("Nemo management: could not store a graced login for later reporting: {}", err);
+        }
+    }
+}
+
+/// Keep the newest GRACE_AUDIT_MAX entries.
+fn bounded_push(list: &mut Vec<serde_json::Value>, v: serde_json::Value) {
+    list.push(v);
+    if list.len() > GRACE_AUDIT_MAX {
+        let drop = list.len() - GRACE_AUDIT_MAX;
+        list.drain(..drop);
+    }
+}
+
+/// connection.rs: a login admitted under the outage grace (the audit entry as it would
+/// have been posted). Reported after the next accepted poll.
+pub(crate) fn queue_grace_audit(v: serde_json::Value) {
+    let _g = GRACE_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = read_grace_audits();
+    let mut v = v;
+    v["graced_at"] = serde_json::json!(epoch_now());
+    bounded_push(&mut list, v);
+    write_grace_audits(&list);
+}
+
+/// Post the queued graced logins (device-signed, like every session audit) on a thread.
+fn deliver_grace_audits() {
+    if read_grace_audits().is_empty()
+        || GRACE_AUDIT_DELIVERING.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    std::thread::spawn(|| {
+        let url = crate::get_audit_server(
+            Config::get_option("api-server"),
+            Config::get_option("custom-rendezvous-server"),
+            "conn".to_owned(),
+        );
+        let (pk, sig) = nemo_device_sign("nemo-audit", &Config::get_id());
+        if !url.is_empty() && !pk.is_empty() {
+            let _g = GRACE_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut left = Vec::new();
+            for mut v in read_grace_audits() {
+                v["device_key_pub"] = serde_json::json!(pk);
+                v["device_key_sig"] = serde_json::json!(sig);
+                v["delivered_late"] = serde_json::json!(true);
+                let ok = crate::post_request_sync(url.clone(), v.to_string(), "")
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .map(|r| r.get("error").is_none())
+                    .unwrap_or(false);
+                if !ok {
+                    left.push(v);
+                }
+            }
+            if left.is_empty() {
+                log::info!("Nemo management: reported the logins admitted under the outage grace");
+            }
+            write_grace_audits(&left);
+        }
+        GRACE_AUDIT_DELIVERING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 /// Digest of everything an accepted response carries except its issue time: every option
@@ -719,6 +906,12 @@ fn is_policy_only_key(key: &str) -> bool {
         || key == OPTION_NEMO_POLICY_SOURCE
         || key == OPTION_NEMO_POLICY_NAME
         || key == OPTION_NEMO_LOGGED_IN_USER
+        // 1.4.28: the SPA knock secrets live only in memory (secret_policy_keys masks them
+        // in the cached blob); a stored plain copy -- a window save of the whole option map
+        // -- would outlive the policy and survive a removal.
+        || key == crate::nemo_direct::OPTION_KNOCK_KEY
+        || key == crate::nemo_direct::OPTION_KNOCK_HMAC_KEY
+        || key == crate::nemo_direct::OPTION_KNOCK_KEYS
         || crate::nemo_control::NEMO_CONTROL_SETTINGS.contains(&key)
 }
 
@@ -856,6 +1049,9 @@ pub(crate) fn restore_cached_policy() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         scrub_stored_policy_only_keys();
+        scrub_cached_policy_secrets();
+        // Enablers that are past their life are not restored at all.
+        expire_cached_enablers();
         let p = previous_policy();
         let mut n = 0;
         for (key, value) in &p.options {
@@ -897,6 +1093,9 @@ pub(crate) fn start() {
                         }
                     }
                 }
+                // 1.4.28: also when polling is off or refused -- an enabler outlives the
+                // server's word by at most CONTACT_TTL_SECS.
+                expire_cached_enablers();
                 std::thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
             }
         });
@@ -1010,9 +1209,9 @@ fn remember_user_policy(source: &str, name: &str, user: &str) {
 }
 
 fn sync_policy() -> ResultType<()> {
-    // 1.4.28 outage grace: every poll counts as an attempt; only "no HTTP answer" below
-    // marks the server as unreachable.
-    server_contact().on_attempt();
+    // 1.4.28 outage grace: every poll counts as an attempt; its outcome (answer / no answer
+    // / skipped, when dropped undecided) is recorded below.
+    let mut outcome = PollOutcome::start();
     let server = Config::get_option(OPTION_NEMO_MANAGEMENT_SERVER);
     let public_key = Config::get_option(OPTION_NEMO_MANAGEMENT_PUBLIC_KEY);
     let id = Config::get_id();
@@ -1115,13 +1314,34 @@ fn sync_policy() -> ResultType<()> {
         Some(body),
         headers,
     ) {
-        Ok(raw) => raw,
+        Ok(raw) => {
+            outcome.answered();
+            raw
+        }
         Err(err) => {
-            server_contact().on_no_answer();
+            outcome.no_answer();
             return Err(err);
         }
     };
     let http: HttpResponse = serde_json::from_str(&raw)?;
+    // 1.4.28: a SIGNED "removed" notice (HTTP 410). An unsigned 404/403 drops nothing --
+    // the 7-day enabler expiry handles a server that just stops answering.
+    if http.status_code == 410 {
+        match verify_removed_notice(
+            &http.body,
+            &public_key,
+            &id,
+            policy_issued_ts_high_water(),
+            epoch_now(),
+            contact_tolerance(),
+        ) {
+            Ok(issued_ts) => {
+                apply_removed_notice(issued_ts);
+                return Ok(());
+            }
+            Err(why) => log::warn!("Nemo management: ignored a removed notice: {}", why),
+        }
+    }
     if http.status_code != 200 {
         let server_msg = http_error_message(&http.body);
         // Name the refusal's real reason in the window (refused_poll_problem); the clock
@@ -1263,6 +1483,7 @@ fn sync_policy() -> ResultType<()> {
     let persisted = persisted_policy_issued_ts();
     let persist = issued_ts_tracker().accept(payload.issued_ts, content, persisted);
     note_server_contact(payload.issued_ts, now);
+    deliver_grace_audits();
     if let Some(ts) = persist {
         Config::set_option(OPTION_NEMO_POLICY_ISSUED_TS.to_owned(), ts.to_string());
     }
@@ -1681,7 +1902,204 @@ fn secret_policy_keys() -> &'static [&'static str] {
         // its direct attempts fall back to the relay — which is the right trade.
         crate::nemo_direct::OPTION_KNOCK_KEY,
         crate::nemo_direct::OPTION_KNOCK_HMAC_KEY,
+        // 1.4.28: the per-target knock keys too -- the same secrets, one pair per target.
+        crate::nemo_direct::OPTION_KNOCK_KEYS,
     ]
+}
+
+/// 1.4.28: rewrite a cached policy blob that still holds a secret in clear (written by an
+/// older build, e.g. nemo-knock-keys before 1.4.28). Runs once per process start; on Linux
+/// the user --server's config is then synced to root's as usual.
+fn scrub_cached_policy_secrets() {
+    let raw = Config::get_option(OPTION_NEMO_MANAGEMENT_LAST_POLICY);
+    if raw.trim().is_empty() {
+        return;
+    }
+    let previous = previous_policy();
+    let clear: Vec<&str> = secret_policy_keys()
+        .iter()
+        .copied()
+        .filter(|k| {
+            previous
+                .options
+                .get(*k)
+                .map_or(false, |v| v != MANAGED_SECRET_PLACEHOLDER && !v.is_empty())
+        })
+        .collect();
+    if clear.is_empty() {
+        return;
+    }
+    match canonical_policy_json(&policy_for_storage(&previous)) {
+        Ok(text) => {
+            Config::set_option(OPTION_NEMO_MANAGEMENT_LAST_POLICY.to_owned(), text);
+            log::warn!(
+                "Nemo management: masked {} in the cached policy (stored in clear by an older build)",
+                clear.join(", ")
+            );
+        }
+        Err(err) => log::warn!("Nemo management: could not rewrite the cached policy: {}", err),
+    }
+}
+
+// ---- 1.4.28: a removed machine keeps no advantage (operator decision 2026-12-01) ---------
+//
+// ENABLERS -- what lets this machine reach or control other machines -- are dropped once
+// the server has not handed over a policy for CONTACT_TTL_SECS (server time, like the
+// grace cap), and at once on a signed "removed" notice. RESTRICTIONS (outbound off,
+// blocked ids, require-*, policy locks) stay sticky as before (tbfdesk-policy-sticky).
+const ENABLER_POLICY_KEYS: &[&str] = &[
+    crate::nemo_direct::OPTION_DIRECT_ENDPOINTS,
+    crate::nemo_direct::OPTION_KNOCK_KEYS,
+    crate::nemo_direct::OPTION_KNOCK_KEY,
+    crate::nemo_direct::OPTION_KNOCK_HMAC_KEY,
+    "nemo-peer-keys",
+    crate::nemo_control::OPTION_CONTROL_TICKET,
+];
+
+/// Pure: are cached enablers past their life? `last` = server time of the last contact
+/// (0 = none known, so nothing vouches for them).
+fn enablers_due(last: u64, server_now: u64) -> bool {
+    last == 0 || server_now > last.saturating_add(CONTACT_TTL_SECS)
+}
+
+fn any_enabler_present() -> bool {
+    ENABLER_POLICY_KEYS
+        .iter()
+        .any(|k| !Config::get_option(k).trim().is_empty())
+        || !LocalConfig::get_option(crate::nemo_control::LOCAL_USER_TICKET)
+            .trim()
+            .is_empty()
+        || previous_policy()
+            .options
+            .keys()
+            .any(|k| ENABLER_POLICY_KEYS.contains(&k.as_str()))
+}
+
+/// Drop every cached enabler: the live policy maps, the persisted peer-key copy, the
+/// signed-in user's ticket and the cached policy blob (so a restart does not restore them).
+fn drop_cached_enablers(why: &str) {
+    for key in ENABLER_POLICY_KEYS {
+        if let Some(scope) = option_scope(key) {
+            clear_policy_option(scope, key);
+        }
+    }
+    if !Config::get_option("nemo-peer-keys").is_empty() {
+        Config::set_option("nemo-peer-keys".to_owned(), String::new());
+    }
+    // The signed-in user's ticket lives in LocalConfig, which on Linux the window and the
+    // --server share and each rewrite wholesale (review F1): only the window (or the one
+    // Android process) clears it; the --server never presents it anyway.
+    if (!crate::common::is_server() || cfg!(target_os = "android"))
+        && !LocalConfig::get_option(crate::nemo_control::LOCAL_USER_TICKET).trim().is_empty()
+    {
+        crate::nemo_control::remember_user_ticket("");
+    }
+    let mut cached = previous_policy();
+    let before = cached.options.len();
+    cached
+        .options
+        .retain(|k, _| !ENABLER_POLICY_KEYS.contains(&k.as_str()));
+    if cached.options.len() != before {
+        if let Ok(text) = canonical_policy_json(&policy_for_storage(&cached)) {
+            Config::set_option(OPTION_NEMO_MANAGEMENT_LAST_POLICY.to_owned(), text);
+        }
+    }
+    log::warn!(
+        "Nemo management: dropped the cached direct endpoints, knock keys, peer keys and control tickets ({}); restrictions stay",
+        why
+    );
+    crate::ui_interface::refresh_options();
+}
+
+/// Expire cached enablers when no policy arrived for CONTACT_TTL_SECS (server time).
+fn expire_cached_enablers() {
+    let now = epoch_now();
+    let (last, server_now) = contact_times(now);
+    if enablers_due(last, server_now) && any_enabler_present() {
+        drop_cached_enablers(if last == 0 {
+            "no server contact known"
+        } else {
+            "no policy from the server for 7 days"
+        });
+    }
+}
+
+/// The signed notice a server sends (HTTP 410) for a machine it removed.
+#[derive(Deserialize)]
+struct RemovedBody {
+    #[serde(default)]
+    error: String,
+    removed_notice: Option<RemovedNotice>,
+}
+
+#[derive(Deserialize)]
+struct RemovedNotice {
+    #[serde(default)]
+    server_public_key: String,
+    #[serde(default)]
+    signed_payload: String,
+}
+
+#[derive(Deserialize)]
+struct RemovedPayload {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    issued_ts: u64,
+}
+
+/// Pure: verify a "removed" notice (HTTP 410 body) against the PINNED management key.
+/// Ok(issued_ts) only when it is signed by that key (same method as a policy's
+/// signed_payload), names this id, is newer than the newest policy this machine accepted
+/// (a re-provisioned machine ignores an old notice) and not more than `tolerance` ahead
+/// of this clock.
+fn verify_removed_notice(
+    body: &str,
+    pinned_pk_b64: &str,
+    my_id: &str,
+    high_water: u64,
+    now: u64,
+    tolerance: u64,
+) -> Result<u64, String> {
+    let body: RemovedBody = serde_json::from_str(body).map_err(|_| "not a removed notice".to_owned())?;
+    if body.error != "removed" {
+        return Err("not a removed notice".to_owned());
+    }
+    let notice = body.removed_notice.ok_or("no signed notice")?;
+    let pinned = pinned_pk_b64.trim();
+    let pk = crate::common::get_rs_pk(pinned).ok_or("no pinned management key")?;
+    if !notice.server_public_key.trim().is_empty() && notice.server_public_key.trim() != pinned {
+        return Err("signed by another server key".to_owned());
+    }
+    let signed = crate::common::decode64(&notice.signed_payload).map_err(|_| "malformed notice".to_owned())?;
+    let payload = sign::verify(&signed, &pk).map_err(|_| "signature mismatch".to_owned())?;
+    let p: RemovedPayload = serde_json::from_slice(&payload).map_err(|_| "malformed notice payload".to_owned())?;
+    if p.kind != "nemo-removed" {
+        return Err("not a removed notice".to_owned());
+    }
+    if p.id != my_id {
+        return Err("the notice names another machine".to_owned());
+    }
+    if p.issued_ts <= high_water {
+        return Err("older than the newest policy this machine accepted".to_owned());
+    }
+    if p.issued_ts > now.saturating_add(tolerance) {
+        return Err("dated in the future".to_owned());
+    }
+    Ok(p.issued_ts)
+}
+
+/// A verified removal: no enabler survives, restrictions stay, the window shows why.
+fn apply_removed_notice(issued_ts: u64) {
+    drop_cached_enablers("this machine was removed by the administrator");
+    crate::common::nemo_set_claim_status(crate::common::NEMO_CLAIM_REMOVED);
+    set_policy_problem("removed");
+    log::warn!(
+        "Nemo management: the server sent a signed notice (issued {}) that this machine was REMOVED; a new setup string is needed to use it again",
+        issued_ts
+    );
 }
 
 fn policy_url(server: &str) -> String {
@@ -2313,29 +2731,46 @@ mod config_churn_tests {
 
 #[cfg(test)]
 mod outage_grace_tests {
-    use super::{estimate_server_now, parse_contact, ServerContact};
+    use super::{
+        bounded_push, enablers_due, estimate_server_now, grace_allowed, parse_contact,
+        sane_contact, verify_removed_notice, ServerContact, CONTACT_TTL_SECS, GRACE_AUDIT_MAX,
+    };
+    use hbb_common::sodiumoxide::crypto::sign;
 
     #[test]
     fn grace_needs_polling_on_and_a_latest_attempt_without_any_answer() {
         // A fresh process (an old persisted stamp changes nothing): strict until it polled.
         let mut c = ServerContact::default();
         assert!(!c.grace_possible(true), "no attempt yet -> strict");
-        // The poll got no HTTP answer: grace possible -- only while polling is on.
+        // An attempt in flight is no news (review F4).
         c.on_attempt();
+        assert!(!c.grace_possible(true));
         c.on_no_answer();
         assert!(c.grace_possible(true));
         assert!(!c.grace_possible(false), "polling switched off -> strict");
-        // The next poll gets an answer -- 200 or a 403 refusal alike: on_attempt with no
-        // on_no_answer -> grace over.
+        // The next poll is under way: the grace stays while it is in flight ...
         c.on_attempt();
+        assert!(c.grace_possible(true), "a request in flight does not end the grace");
+        // ... and ends with ANY HTTP answer -- 200 or a 403 refusal alike.
+        c.on_answer();
         assert!(!c.grace_possible(true), "any HTTP answer ends the grace");
-        // Unreachable again -> possible again.
+        // Unreachable again -> possible again; a poll skipped before any request ends it.
         c.on_attempt();
         c.on_no_answer();
         assert!(c.grace_possible(true));
-        // A poll skipped before any request is no evidence of an outage: ends it too.
         c.on_attempt();
+        c.on_skipped();
         assert!(!c.grace_possible(true));
+    }
+
+    #[test]
+    fn no_grace_without_any_known_contact() {
+        let mut c = ServerContact::default();
+        c.on_attempt();
+        c.on_no_answer();
+        assert!(!grace_allowed(0, c, true), "no stamp and no policy high-water -> strict");
+        assert!(grace_allowed(1_000, c, true));
+        assert!(!grace_allowed(1_000, c, false));
     }
 
     #[test]
@@ -2348,7 +2783,105 @@ mod outage_grace_tests {
         assert_eq!(estimate_server_now((1_000, 50_000), 53_600), 4_600);
         // A local clock that went back: no negative elapsed time.
         assert_eq!(estimate_server_now((1_000, 50_000), 40_000), 1_000);
-        // No contact at all: the local clock is all there is.
+        // No contact (or no local time for it): the local clock is all there is.
         assert_eq!(estimate_server_now((0, 0), 77), 77);
+        assert_eq!(estimate_server_now((1_000, 0), 77), 77);
+    }
+
+    #[test]
+    fn a_stamp_from_the_future_is_not_believed() {
+        // review F3: a future local time would freeze the elapsed time (and the caps).
+        assert_eq!(sane_contact((1_000, 2_000), 2_000, 300), (1_000, 2_000));
+        assert_eq!(sane_contact((1_000, 2_301), 2_000, 300), (0, 0));
+        assert_eq!(sane_contact((2_301, 1_000), 2_000, 300), (0, 0));
+        assert_eq!(sane_contact((2_300, 2_300), 2_000, 300), (2_300, 2_300));
+    }
+
+    #[test]
+    fn cached_enablers_expire_seven_days_after_the_last_policy() {
+        assert!(enablers_due(0, 5), "nothing vouches for them");
+        assert!(!enablers_due(1_000, 1_000 + CONTACT_TTL_SECS), "exactly 7 days: still valid");
+        assert!(enablers_due(1_000, 1_000 + CONTACT_TTL_SECS + 1));
+        assert!(!enablers_due(1_000, 2_000));
+    }
+
+    #[test]
+    fn the_per_target_knock_keys_never_reach_the_stored_blob() {
+        use super::{is_policy_only_key, policy_for_storage, ManagementPolicy, MANAGED_SECRET_PLACEHOLDER};
+        let mut p = ManagementPolicy::default();
+        p.options.insert(crate::nemo_direct::OPTION_KNOCK_KEYS.to_owned(), "t1=k:h".to_owned());
+        p.options.insert(crate::nemo_direct::OPTION_KNOCK_KEY.to_owned(), "k".to_owned());
+        p.options.insert("nemo-outbound-enabled".to_owned(), "N".to_owned());
+        let stored = policy_for_storage(&p);
+        assert_eq!(stored.options[crate::nemo_direct::OPTION_KNOCK_KEYS], MANAGED_SECRET_PLACEHOLDER);
+        assert_eq!(stored.options[crate::nemo_direct::OPTION_KNOCK_KEY], MANAGED_SECRET_PLACEHOLDER);
+        assert_eq!(stored.options["nemo-outbound-enabled"], "N", "a restriction is stored as is");
+        // A plain stored copy (a window save) is scrubbed and stripped like other policy-only keys.
+        for k in [
+            crate::nemo_direct::OPTION_KNOCK_KEYS,
+            crate::nemo_direct::OPTION_KNOCK_KEY,
+            crate::nemo_direct::OPTION_KNOCK_HMAC_KEY,
+        ] {
+            assert!(is_policy_only_key(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn the_graced_login_list_is_bounded() {
+        let mut list = Vec::new();
+        for i in 0..(GRACE_AUDIT_MAX + 7) {
+            bounded_push(&mut list, serde_json::json!({ "n": i }));
+        }
+        assert_eq!(list.len(), GRACE_AUDIT_MAX);
+        assert_eq!(list[0]["n"], 7, "the oldest are dropped");
+        assert_eq!(list[GRACE_AUDIT_MAX - 1]["n"], GRACE_AUDIT_MAX + 6);
+    }
+
+    fn notice(sk: &sign::SecretKey, pk_b64: &str, kind: &str, id: &str, ts: u64) -> String {
+        let payload = serde_json::json!({ "kind": kind, "id": id, "issued_ts": ts }).to_string();
+        let signed = sign::sign(payload.as_bytes(), sk);
+        serde_json::json!({
+            "error": "removed",
+            "removed_notice": {
+                "server_public_key": pk_b64,
+                "signed_payload": crate::common::encode64(&signed),
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn only_a_signed_fresh_removed_notice_for_this_machine_counts() {
+        hbb_common::sodiumoxide::init().ok();
+        let (pk, sk) = sign::gen_keypair();
+        let pinned = crate::common::encode64(pk.as_ref());
+        let ok = |body: &str| verify_removed_notice(body, &pinned, "352069946", 5_000, 10_000, 300);
+        // Valid.
+        assert_eq!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 9_000)), Ok(9_000));
+        // Another machine; another kind; not newer than the accepted-policy high-water (a
+        // re-provisioned machine ignores an old notice); from the future.
+        assert!(ok(&notice(&sk, &pinned, "nemo-removed", "111111111", 9_000)).is_err());
+        assert!(ok(&notice(&sk, &pinned, "nemo-other", "352069946", 9_000)).is_err());
+        assert!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 5_000)).is_err());
+        assert!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 10_301)).is_err());
+        // Signed by another key (also when it names itself as the server key).
+        let (rpk, rsk) = sign::gen_keypair();
+        let rogue = crate::common::encode64(rpk.as_ref());
+        assert!(ok(&notice(&rsk, &pinned, "nemo-removed", "352069946", 9_000)).is_err());
+        assert!(ok(&notice(&rsk, &rogue, "nemo-removed", "352069946", 9_000)).is_err());
+        // Unsigned or other bodies: nothing.
+        assert!(ok(r#"{"error":"removed"}"#).is_err());
+        assert!(ok(r#"{"error":"peer not found"}"#).is_err());
+        assert!(ok("not json").is_err());
+        // No pinned key on this machine: nothing can be verified.
+        assert!(verify_removed_notice(
+            &notice(&sk, &pinned, "nemo-removed", "352069946", 9_000),
+            "",
+            "352069946",
+            5_000,
+            10_000,
+            300
+        )
+        .is_err());
     }
 }

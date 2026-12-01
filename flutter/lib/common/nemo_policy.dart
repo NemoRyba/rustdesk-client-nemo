@@ -46,6 +46,10 @@ String nemoPolicyProblemText(String raw) {
     case 'key-refused':
       why = translate('nemo_policy_key_refused');
       break;
+    // 1.4.28: a signed "removed" notice -- not a policy that failed to apply, the end of
+    // this machine's membership; said on its own, without the "not applied" lead-in.
+    case 'removed':
+      return translate('nemo_policy_removed');
     case 'failed':
       why = '${translate('nemo_policy_failed')} $detail';
       break;
@@ -142,6 +146,14 @@ String nemoPolicyProblemRaw() => _opt(kNemoPolicyProblem);
 /// [mobile]: wraps instead of eliding, and the tooltip opens on tap.
 Widget nemoAppliedPolicyLabel(String text, String problem,
     {double? fontSize, bool mobile = false}) {
+  // TBFDesk 1.4.28: a removed machine says so instead of naming a policy it no longer has.
+  if (problem == 'removed' || problem.startsWith('removed|')) {
+    return Text(nemoPolicyProblemText(problem),
+        maxLines: mobile ? null : 1,
+        softWrap: mobile,
+        overflow: mobile ? null : TextOverflow.ellipsis,
+        style: TextStyle(fontSize: fontSize, color: kColorWarn));
+  }
   if (text.isEmpty) return const SizedBox.shrink();
   final why = nemoPolicyProblemText(problem);
   return Tooltip(

@@ -19,7 +19,7 @@ import 'package:get/get.dart';
 
 const Color kNemoAccent = Color(0xFF0B7285);
 
-enum _NemoGateState { none, noKey, claimPending, claimDenied, login }
+enum _NemoGateState { none, noKey, claimPending, claimDenied, removed, login }
 
 /// TBFDesk 1.4.28: true while a gate covers the desktop main window. Sciter's App.render
 /// then shows nothing but the gate card (no settings dialog), so desktop_tab_page.dart
@@ -43,6 +43,9 @@ _NemoGateState _currentGate({bool requireDeviceKey = true}) {
   final claim = bind.mainNemoClaimStatus().trim();
   if (claim == 'pending') return _NemoGateState.claimPending;
   if (claim == 'denied') return _NemoGateState.claimDenied;
+  // TBFDesk 1.4.28: the server sent a signed "removed" notice for this machine
+  // (nemo_management_client::verify_removed_notice): desktop and Android alike.
+  if (claim == 'removed') return _NemoGateState.removed;
   if (nemoLoginRequired() && !_nemoSignedIn()) {
     return _NemoGateState.login;
   }
@@ -192,6 +195,13 @@ class _NemoGateState2 extends State<NemoGate> {
             text: translate(
                 'Your administrator refused this device key. Ask them to clear the request or to issue a new key for this machine.'),
             primary: false,
+          );
+        case _NemoGateState.removed:
+          return _NemoGateCard(
+            heading: translate('This computer was removed from TBFDesk'),
+            text: translate(
+                'This computer was removed from TBFDesk by your administrator. Import a new setup string to use it again.'),
+            primary: true,
           );
       }
   }
