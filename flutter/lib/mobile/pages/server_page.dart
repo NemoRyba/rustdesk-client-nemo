@@ -120,6 +120,24 @@ class _DropDownAction extends StatelessWidget {
                 enabled: !localPasswordDisabled,
                 child: Text(translate("Set permanent password")),
               ),
+            // TBFDesk 1.4.28: Sciter Settings -> Password "Clear permanent
+            // password" (desktop Password card): shown while a locally set
+            // permanent password exists, inert while the policy disables the
+            // local password.
+            if (showPasswordOption &&
+                verificationMethod != kUseTemporaryPassword &&
+                !isChangePermanentPasswordDisabled() &&
+                bind.mainGetCommonSync(key: 'local-permanent-password-set') ==
+                    'true')
+              PopupMenuItem(
+                value: "clearPermanentPassword",
+                enabled: !localPasswordDisabled,
+                child: Tooltip(
+                  message: translate(
+                      'Remove the fixed password so only the one-time password works.'),
+                  child: Text(translate("Clear permanent password")),
+                ),
+              ),
             if (showPasswordOption &&
                 verificationMethod != kUsePermanentPassword)
               PopupMenuItem(
@@ -170,6 +188,10 @@ class _DropDownAction extends StatelessWidget {
             changeIdDialog();
           } else if (value == "setPermanentPassword") {
             setPasswordDialog();
+          } else if (value == "clearPermanentPassword") {
+            // TBFDesk 1.4.28: Sciter handler.set_permanent_password("").
+            await bind.mainSetPermanentPasswordWithResult(password: '');
+            await gFFI.serverModel.updatePasswordModel();
           } else if (value == "setTemporaryPasswordLength") {
             setTemporaryPasswordLengthDialog(gFFI.dialogManager);
           } else if (value == "allowNumericOneTimePassword") {
@@ -632,6 +654,56 @@ class PermissionChecker extends StatefulWidget {
 }
 
 class _PermissionCheckerState extends State<PermissionChecker> {
+  // TBFDesk 1.4.28: the permission switches the TBF policy can fix. Sciter greys a
+  // fixed permission row and ignores its click (index.tis pEnable/tRow, data-fixed);
+  // desktop greys it (_OptionCheckBox with isOptionFixed).
+  static const List<String> _kNemoPolicyKeys = [
+    kOptionEnableKeyboard,
+    kOptionEnableFileTransfer,
+    kOptionEnableAudio,
+    kOptionEnableClipboard,
+  ];
+  Timer? _nemoPolicyTimer;
+  String _nemoPolicySeen = '';
+
+  /// Which of [_kNemoPolicyKeys] the policy fixes, and to what.
+  String _nemoPolicyState() => _kNemoPolicyKeys
+      .map((k) => isOptionFixed(k) == true
+          ? 'F:${bind.mainGetOptionSync(key: k)}'
+          : '-')
+      .join('|');
+
+  @override
+  void initState() {
+    super.initState();
+    // TBFDesk 1.4.28: follow a policy change while the page is open -- re-read the
+    // switches (they were read once, in checkAndroidPermission) and their greying.
+    _nemoPolicySeen = _nemoPolicyState();
+    _nemoPolicyTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      final now = _nemoPolicyState();
+      if (now == _nemoPolicySeen) return;
+      _nemoPolicySeen = now;
+      gFFI.serverModel.checkAndroidPermission();
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _nemoPolicyTimer?.cancel();
+    super.dispose();
+  }
+
+  /// TBFDesk 1.4.28: false greys the switch of a policy-fixed [key]. Android also
+  /// ties each switch to an OS permission (accessibility, storage, microphone), so a
+  /// fixed switch stays live only while it shows the opposite of the policy value:
+  /// the user can then grant that OS permission to reach what the admin set, never
+  /// move away from it. The Rust side refuses the write too (main_set_option).
+  bool _nemoPermissionChangeAllowed(String key, bool isOk) {
+    if (isOptionFixed(key) != true) return true;
+    return isOk != option2bool(key, bind.mainGetOptionSync(key: key));
+  }
+
   @override
   Widget build(BuildContext context) {
     final serverModel = Provider.of<ServerModel>(context);
@@ -668,21 +740,30 @@ class _PermissionCheckerState extends State<PermissionChecker> {
                         bind.mainGetLocalOption(key: "show-scam-warning") != "N"
                     ? () => showScamWarning(context, serverModel)
                     : serverModel.toggleService),
+          // TBFDesk 1.4.28: Input Control, Transfer file, Audio Capture and Enable
+          // clipboard are greyed when the policy fixes them (see
+          // _nemoPermissionChangeAllowed).
           PermissionRow(
             translate("Input Control"),
             serverModel.inputOk,
             serverModel.toggleInput,
+            enabled: _nemoPermissionChangeAllowed(
+                kOptionEnableKeyboard, serverModel.inputOk),
           ),
           PermissionRow(
             translate("Transfer file"),
             serverModel.fileOk,
             serverModel.toggleFile,
-            enabled: !permissionChangeLocked,
+            enabled: !permissionChangeLocked &&
+                _nemoPermissionChangeAllowed(
+                    kOptionEnableFileTransfer, serverModel.fileOk),
           ),
           hasAudioPermission
               ? PermissionRow(translate("Audio Capture"), serverModel.audioOk,
                   serverModel.toggleAudio,
-                  enabled: !permissionChangeLocked)
+                  enabled: !permissionChangeLocked &&
+                      _nemoPermissionChangeAllowed(
+                          kOptionEnableAudio, serverModel.audioOk))
               : Row(children: [
                   Icon(Icons.info_outline).marginOnly(right: 15),
                   Expanded(
@@ -695,7 +776,9 @@ class _PermissionCheckerState extends State<PermissionChecker> {
             translate("Enable clipboard"),
             serverModel.clipboardOk,
             serverModel.toggleClipboard,
-            enabled: !permissionChangeLocked,
+            enabled: !permissionChangeLocked &&
+                _nemoPermissionChangeAllowed(
+                    kOptionEnableClipboard, serverModel.clipboardOk),
           ),
         ]));
   }

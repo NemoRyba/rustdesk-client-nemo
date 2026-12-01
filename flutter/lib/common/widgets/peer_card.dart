@@ -207,6 +207,20 @@ class _PeerCardState extends State<_PeerCard>
     return peerTabShowNote(widget.tab) && peer.note.isNotEmpty;
   }
 
+  // TBFDesk 1.4.28: the tile (220 px) and grid cards leave about 126 / 154 px for
+  // the alias, so a 25-character one is cut off; Sciter's list card (270 px,
+  // index.css) shows it in full. The whole alias and the ID on hover (desktop only,
+  // like the tags tooltip; an empty message adds no gesture on a phone).
+  Widget _nemoAliasTooltip(Peer peer, Widget child) => Tooltip(
+        message: !(isDesktop || isWebDesktop)
+            ? ''
+            : peer.alias.isEmpty
+                ? formatID(peer.id)
+                : '${peer.alias}\n${translate('ID')}: ${formatID(peer.id)}',
+        waitDuration: const Duration(seconds: 1),
+        child: child,
+      );
+
   makeChild(bool isPortrait, Peer peer) {
     final name = hideUsernameOnCard == true
         ? peer.hostname
@@ -261,11 +275,15 @@ class _PeerCardState extends State<_PeerCard>
                       Row(children: [
                         getOnline(isPortrait ? 4 : 8, peer.online),
                         Expanded(
-                            child: Text(
-                          peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall,
-                        )),
+                            child: _nemoAliasTooltip(
+                                peer,
+                                Text(
+                                  peer.alias.isEmpty
+                                      ? formatID(peer.id)
+                                      : peer.alias,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.titleSmall,
+                                ))),
                       ]).marginOnly(top: isPortrait ? 0 : 2),
                       Row(
                         children: [
@@ -447,11 +465,15 @@ class _PeerCardState extends State<_PeerCard>
                           child: Row(children: [
                         getOnline(8, peer.online),
                         Expanded(
-                            child: Text(
-                          peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall,
-                        )),
+                            child: _nemoAliasTooltip(
+                                peer,
+                                Text(
+                                  peer.alias.isEmpty
+                                      ? formatID(peer.id)
+                                      : peer.alias,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.titleSmall,
+                                ))),
                       ]).paddingSymmetric(vertical: 8)),
                       checkBoxOrActionMoreLandscape(peer, isTile: false),
                     ],
@@ -634,9 +656,9 @@ abstract class BasePeerCard extends StatelessWidget {
         style: style,
       ),
       proc: () {
-        if (isTerminalRunAsAdmin) {
-          setEnvTerminalAdmin();
-        }
+        // TBFDesk 1.4.28: IS_TERMINAL_ADMIN is set by connect() once the policy
+        // checks passed; set here, a refused admin terminal left it for the next
+        // plain one (Sciter passes "admin" as an argument, ab.tis -> createNewConnect).
         connectInPeerTab(
           context,
           peer,
@@ -646,6 +668,7 @@ abstract class BasePeerCard extends StatelessWidget {
           isTcpTunneling: isTcpTunneling,
           isRDP: isRDP,
           isTerminal: isTerminal || isTerminalRunAsAdmin,
+          isTerminalAdmin: isTerminalRunAsAdmin,
         );
       },
       padding: menuPadding,
@@ -1720,6 +1743,8 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     bool isTcpTunneling = false,
     bool isRDP = false,
     bool isTerminal = false,
+    // TBFDesk 1.4.28: "Run as administrator", applied by connect() (G27).
+    bool isTerminalAdmin = false,
     bool forceRelay = false}) async {
   var password = '';
   bool isSharedPassword = false;
@@ -1752,6 +1777,7 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       isSharedPassword: isSharedPassword,
       isFileTransfer: isFileTransfer,
       isTerminal: isTerminal,
+      isTerminalAdmin: isTerminalAdmin,
       isViewCamera: isViewCamera,
       isTcpTunneling: isTcpTunneling,
       isRDP: isRDP,

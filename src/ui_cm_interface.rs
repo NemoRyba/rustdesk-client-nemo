@@ -433,6 +433,28 @@ pub fn switch_permission_all(name: String, enabled: bool) {
         );
         return;
     }
+    // TBFDesk 1.4.28: never push a value AWAY from the one the TBF policy fixes to the
+    // sessions that are already connected (main_set_option refuses the switch first;
+    // this holds for any caller). A push TOWARD the policy value goes through, so a
+    // session that predates the policy can be brought into line. Sciter never writes a
+    // fixed permission row. Config::get_option returns the policy (overwrite) value.
+    let option_key = match name.as_str() {
+        "keyboard" => Some(hbb_common::config::keys::OPTION_ENABLE_KEYBOARD),
+        "clipboard" => Some(hbb_common::config::keys::OPTION_ENABLE_CLIPBOARD),
+        "file" => Some(hbb_common::config::keys::OPTION_ENABLE_FILE_TRANSFER),
+        "audio" => Some(hbb_common::config::keys::OPTION_ENABLE_AUDIO),
+        _ => None,
+    };
+    if option_key.map_or(false, |k| {
+        crate::ui_interface::is_option_fixed(k) && enabled != option2bool(k, &Config::get_option(k))
+    }) {
+        log::info!(
+            "blocked cm switch_permission_all, fixed by the TBF policy, permission={}, enabled={}",
+            name,
+            enabled
+        );
+        return;
+    }
     for (_, client) in CLIENTS.read().unwrap().iter() {
         allow_err!(client.tx.send(Data::SwitchPermission {
             name: name.clone(),

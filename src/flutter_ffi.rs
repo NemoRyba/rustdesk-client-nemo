@@ -980,6 +980,30 @@ pub fn main_show_option(_key: String) -> SyncReturn<bool> {
 }
 
 pub fn main_set_option(key: String, value: String) {
+    // TBFDesk 1.4.28: refuse a permission switch AWAY from the value the TBF policy
+    // fixes BEFORE anything acts on it. set_option drops a fixed key, but only after
+    // switch_permission_all below has pushed the new value to every connected session
+    // (Input Control was not gated at all). A switch TOWARD the policy value still goes
+    // through: a session that predates the policy keeps its old permission until a
+    // SwitchPermission reaches it, and set_option drops the write anyway. Sciter greys a
+    // fixed permission row and never writes it (index.tis pEnable/tRow, data-fixed).
+    // Config::get_option returns the OVERWRITE_SETTINGS (policy) value for these keys.
+    #[cfg(target_os = "android")]
+    if (key.eq(config::keys::OPTION_ENABLE_KEYBOARD)
+        || key.eq(config::keys::OPTION_ENABLE_CLIPBOARD)
+        || key.eq(config::keys::OPTION_ENABLE_FILE_TRANSFER)
+        || key.eq(config::keys::OPTION_ENABLE_AUDIO))
+        && is_option_fixed(&key)
+        && config::option2bool(&key, &value)
+            != config::option2bool(&key, &config::Config::get_option(&key))
+    {
+        log::info!(
+            "refused main_set_option for a policy-fixed key, key={}, value={}",
+            key,
+            value
+        );
+        return;
+    }
     #[cfg(target_os = "android")]
     {
         let is_permission_option = key.eq(config::keys::OPTION_ENABLE_CLIPBOARD)

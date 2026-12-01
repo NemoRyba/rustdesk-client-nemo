@@ -236,6 +236,10 @@ class RemoteToolbar extends StatefulWidget {
   // TBFDesk: this window was opened for a single display of a session that
   // lives in another window; the display-mode control belongs to that one.
   final bool nemoDisplayWindow;
+  // TBFDesk 1.4.28: in such a display window, the session window that opened
+  // it: "all displays in one window" is handed to it (Sciter remote.rs
+  // #b-all -> main_action("all") -> remote.tis nemoDisplayWindowAction).
+  final int? nemoOpenerWindowId;
 
   RemoteToolbar({
     Key? key,
@@ -246,6 +250,7 @@ class RemoteToolbar extends StatefulWidget {
     required this.onEnterOrLeaveImageCleaner,
     required this.setRemoteState,
     this.nemoDisplayWindow = false,
+    this.nemoOpenerWindowId,
   }) : super(key: key);
 
   @override
@@ -444,11 +449,49 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         return _MonitorMenu(
             id: widget.id,
             ffi: widget.ffi,
-            setRemoteState: widget.setRemoteState);
+            setRemoteState: widget.setRemoteState,
+            nemoOpenerWindowId: widget.nemoOpenerWindowId);
       } else {
         return Offstage();
       }
     }));
+    // TBFDesk 1.4.28: a display window ("windows" mode) has no mode control,
+    // but, like Sciter's display-window bar (remote.rs #b-all, title
+    // nemo_mode_all_tip), one button that puts every display back into the
+    // session window. Not in the monitor submenu only: there it is buried.
+    final opener = widget.nemoOpenerWindowId;
+    if (widget.ffi.connType == ConnType.defaultConn &&
+        widget.nemoDisplayWindow &&
+        opener != null &&
+        !isWeb) {
+      toolbarItems.add(Obx(() {
+        if (PrivacyModeState.find(widget.id).isEmpty &&
+            pi.displaysCount.value > 1 &&
+            pi.isSupportMultiDisplay) {
+          return _IconMenuButton(
+            tooltip: 'nemo_mode_all_tip',
+            icon: SizedBox(
+              width: _ToolbarTheme.buttonSize,
+              height: _ToolbarTheme.buttonSize,
+              child: Center(
+                  child: Icon(Icons.grid_view, size: 18, color: Colors.white)),
+            ),
+            color: _ToolbarTheme.blueColor,
+            hoverColor: _ToolbarTheme.hoverBlueColor,
+            onPressed: () async {
+              if (await NemoDisplayMode.sendAllToOpener(widget.ffi, opener)) {
+                return;
+              }
+              // The opener is not in "windows" (upstream individual display
+              // windows): all displays in THIS window, as the tooltip says.
+              openMonitorInTheSameTab(kAllDisplayValue, widget.ffi, pi);
+            },
+          );
+        } else {
+          return Offstage();
+        }
+      }));
+    }
     // TBFDesk: display modes + display picker (R4).
     if (widget.ffi.connType == ConnType.defaultConn &&
         !widget.nemoDisplayWindow &&
@@ -598,11 +641,14 @@ class _MonitorMenu extends StatelessWidget {
   final String id;
   final FFI ffi;
   final Function(VoidCallback) setRemoteState;
+  // TBFDesk 1.4.28: see RemoteToolbar.nemoOpenerWindowId.
+  final int? nemoOpenerWindowId;
   const _MonitorMenu({
     Key? key,
     required this.id,
     required this.ffi,
     required this.setRemoteState,
+    this.nemoOpenerWindowId,
   }) : super(key: key);
 
   bool get showMonitorsToolbar =>
@@ -663,10 +709,32 @@ class _MonitorMenu extends StatelessWidget {
         child: Text(translate('Show displays as individual windows')));
   }
 
+  // TBFDesk 1.4.28: is display chip [i] (or the "all monitors" chip) lit?
+  // Sciter header.tis lights every display on screen: in a multi-display mode
+  // (all / span / windows) all the picked displays, not just one. The "all"
+  // chip ("all displays in this window", see onPressed) only in all / span
+  // while every display is picked: in "windows" its click leaves that mode.
+  // Call inside an Obx: it reads the mode and the pick (Rx). A display
+  // window has no NemoDisplayMode (find == null) and keeps the upstream rule
+  // (its own display).
+  bool _nemoIsShown(int i, int curDisplay) {
+    final nemo = NemoDisplayMode.find(ffi);
+    if (nemo != null && nemo.mode.value != NemoDisplayMode.single) {
+      final sel = nemo.selectedDisplays();
+      if (i == kAllDisplayValue) {
+        final m = nemo.mode.value;
+        return (m == NemoDisplayMode.all || m == NemoDisplayMode.span) &&
+            sel.length == ffi.ffiModel.pi.displays.length;
+      }
+      return sel.contains(i);
+    }
+    return i == curDisplay;
+  }
+
   buildOneMonitorButton(i, curDisplay) => Text(
         '${i + 1}',
         style: TextStyle(
-          color: i == curDisplay
+          color: _nemoIsShown(i, curDisplay)
               ? _ToolbarTheme.blueColor
               : _ToolbarTheme.inactiveColor,
           fontSize: 12,
@@ -698,10 +766,11 @@ class _MonitorMenu extends StatelessWidget {
             hMargin: isMulti ? null : 6,
             vMargin: isMulti ? null : 12,
             topLevel: false,
-            color: i == display.value
+            // TBFDesk 1.4.28: lit while on screen in any display mode.
+            color: _nemoIsShown(i, display.value)
                 ? _ToolbarTheme.blueColor
                 : _ToolbarTheme.inactiveColor,
-            hoverColor: i == display.value
+            hoverColor: _nemoIsShown(i, display.value)
                 ? _ToolbarTheme.hoverBlueColor
                 : _ToolbarTheme.hoverInactiveColor,
             width: isAllMonitors ? width.value : null,
@@ -771,13 +840,16 @@ class _MonitorMenu extends StatelessWidget {
                 color: Colors.grey,
                 width: 1.0,
               ),
-              color: display.value == i ? activeBgColor : Colors.white,
+              // TBFDesk 1.4.28: every display on screen, see _nemoIsShown.
+              color: _nemoIsShown(i, display.value)
+                  ? activeBgColor
+                  : Colors.white,
             ),
             child: Center(
                 child: Text(
               '${i + 1}',
               style: TextStyle(
-                color: display.value == i
+                color: _nemoIsShown(i, display.value)
                     ? activeTextColor
                     : _ToolbarTheme.inactiveColor,
                 fontSize: fontSize,
@@ -821,9 +893,10 @@ class _MonitorMenu extends StatelessWidget {
                   sessionId: ffi.sessionId) ==
               'Y';
       if (i == kAllDisplayValue && !individualWindows) {
-        if (nemo.mode.value != NemoDisplayMode.all) {
-          nemo.setMode(NemoDisplayMode.all);
-        }
+        // TBFDesk 1.4.28: "Show all displays" (tooltip nemo_pick_all, Sciter
+        // header.tis #pick-all -> selectAllDisplays), so the chip is lit
+        // afterwards; see NemoDisplayMode.showAllDisplays.
+        nemo.showAllDisplays();
         return;
       }
       if (i != kAllDisplayValue && nemo.mode.value != NemoDisplayMode.single) {
@@ -831,6 +904,22 @@ class _MonitorMenu extends StatelessWidget {
         return;
       }
     }
+    // TBFDesk 1.4.28: in a display window of "windows" mode the "all
+    // monitors" chip puts every display back into the session window (Sciter
+    // remote.rs #b-all -> main_action("all")), instead of showing them all
+    // in this window while the session window stays in "windows".
+    final opener = nemoOpenerWindowId;
+    if (nemo == null && opener != null && i == kAllDisplayValue) {
+      NemoDisplayMode.sendAllToOpener(ffi, opener).then((done) {
+        if (!done) _switchDisplay(i, pi, isMulti);
+      });
+      return;
+    }
+    _switchDisplay(i, pi, isMulti);
+  }
+
+  // The upstream display switch (unchanged).
+  void _switchDisplay(int i, PeerInfo pi, bool isMulti) {
     RxInt display = CurrentDisplayState.find(id);
     if (display.value != i) {
       final isChooseDisplayToOpenInNewWindow = pi.isSupportMultiDisplay &&
@@ -3033,11 +3122,39 @@ class NemoDisplayMode {
 
   static NemoDisplayMode? findByPeerId(String peerId) => _byPeer[peerId];
 
+  // TBFDesk 1.4.28: window event, display window -> the session window that
+  // opened it: {'id': peer id, 'action': 'all'} (Sciter remote.rs main_action
+  // -> remote.tis nemoDisplayWindowAction). Handled in remote_tab_page.dart;
+  // returns true when that window was in "windows" and took it.
+  static const String kWindowEventDisplayWindowAction =
+      'tbf_display_window_action';
+
+  // TBFDesk 1.4.28: "all displays in one window", from a display window.
+  static Future<bool> sendAllToOpener(FFI ffi, int opener) async {
+    try {
+      final res = await DesktopMultiWindow.invokeMethod(
+          opener,
+          kWindowEventDisplayWindowAction,
+          jsonEncode({'id': ffi.id, 'action': 'all'}));
+      return res == true;
+    } catch (e) {
+      debugPrint('nemo display window: "all" not delivered to $opener: $e');
+      return false;
+    }
+  }
+
   static void remove(FFI ffi) {
     final cur = _byPeer[ffi.id];
     if (cur == null || !identical(cur.ffi, ffi)) return;
     _byPeer.remove(ffi.id);
     cur._topoTimer?.cancel();
+    // TBFDesk 1.4.28: the session window's session went away (tab closed,
+    // Disconnect, connection ended) in "windows": close its display windows
+    // too, as Sciter does (remote.rs SciterSession::detached ->
+    // close_all_display_windows). They would otherwise keep streaming and
+    // controlling the remote on the other monitors. Unregistered first, so
+    // their close reports find no mode to switch back to "all".
+    if (cur.mode.value == windows) cur.closeDisplayWindowsNow();
     // TBFDesk: the session went away while spanning: give the window its tab
     // bar (only the UI was "full screen", see _enterSpan) and its placement
     // back, before the closing window saves its position.
@@ -3054,6 +3171,8 @@ class NemoDisplayMode {
   bool _busy = false;
   // Displays this window opened a window for, in "windows" mode.
   List<int> _openedDisplayWindows = [];
+  // TBFDesk 1.4.28: the session is closing (closeDisplayWindowsNow ran).
+  bool _closing = false;
   // Window placement to return to after "span" / "windows".
   bool _placementSaved = false;
   Rect? _savedFrame;
@@ -3138,6 +3257,26 @@ class NemoDisplayMode {
   }
 
   Future<void> selectAll() => _setShown('');
+
+  // TBFDesk 1.4.28: the toolbar's "all monitors" chip, "Show all displays"
+  // (Sciter header.tis #pick-all -> selectAllDisplays: every display picked,
+  // the current multi mode re-applied). In all / span a picked subset is
+  // widened in that mode; from single / windows (and span with every display
+  // picked, as before) it is the "all" mode, one window, with every display.
+  // Ends with the chip lit (_MonitorMenu._nemoIsShown). Awaited in turn:
+  // setMode is skipped while _busy, and _setShown then only stores the pick.
+  Future<void> showAllDisplays() async {
+    final m = mode.value;
+    final full = selectedDisplays().length >= pi.displays.length;
+    if ((m == all || m == span) && !full) {
+      await selectAll();
+      return;
+    }
+    // "all" first, then widen: widening in "windows" would re-open windows.
+    if (m != all) await setMode(all);
+    if (mode.value != all) return; // busy, or not applied
+    if (selectedDisplays().length < pi.displays.length) await selectAll();
+  }
 
   Future<void> _setShown(String raw) async {
     shownRaw.value = raw;
@@ -3237,9 +3376,10 @@ class NemoDisplayMode {
 
   // The picked displays in this window: stream only those and lay out only
   // those (FfiModel.nemoSetShownDisplays / PeerInfo.getCurDisplayIndices).
-  // The displays keep their real positions relative to each other, so an
-  // unpicked display between two picked ones leaves a gap (Sciter packs them
-  // side by side instead; Flutter maps the pointer through one rectangle).
+  // TBFDesk 1.4.28: a strict subset is packed side by side, left to right,
+  // like Sciter remote.tis shownLayout (FfiModel.nemoSpanTiles draws it and
+  // maps the pointer per tile); with every display picked they keep their
+  // real positions.
   Future<void> _applyAll() async {
     final sel = selectedDisplays();
     final subset = sel.length == pi.displays.length ? null : sel;
@@ -3317,8 +3457,9 @@ class NemoDisplayMode {
   // (FfiModel.nemoSpanTiles draws them, InputModel maps the pointer through
   // the tile it is over). With a different number of displays than monitors
   // the "all" layout is spread across the whole span instead (Sciter's
-  // fallback). Like Sciter's hidden header, the tab bar and window border are
-  // hidden while spanning -- UI-only full screen, the OS window stays a plain
+  // fallback; TBFDesk 1.4.28: a strict subset packed, see _applyAll). Like
+  // Sciter's hidden header, the tab bar and window border are hidden while
+  // spanning -- UI-only full screen, the OS window stays a plain
   // window -- and the toolbar sits on the leftmost monitor (header.tis).
   Future<bool> _enterSpan(List<Rect> mons) async {
     if (mons.length < 2) return false;
@@ -3392,6 +3533,15 @@ class NemoDisplayMode {
       await Future.delayed(const Duration(milliseconds: 300));
     }
     await tryMoveToScreenAndMaximize(mons[0]);
+    // TBFDesk 1.4.28: the session went away during the awaits above (window
+    // closed, Disconnect; mode is set to "windows" before this runs, the list
+    // below was still empty, so closeDisplayWindowsNow had nothing to close):
+    // open no display windows that would outlive it (Sciter: display windows
+    // are children of the session window). No fallback to single either.
+    if (_closing || ffi.closed || find(ffi) == null) {
+      debugPrint('display mode windows: session closing, no display windows');
+      return true;
+    }
     _openedDisplayWindows = order.sublist(1);
     for (var k = 1; k < order.length; k++) {
       final m = mons[k < mons.length ? k : mons.length - 1];
@@ -3399,6 +3549,38 @@ class NemoDisplayMode {
           screenRect: m, maximize: true);
     }
     return true;
+  }
+
+  // TBFDesk 1.4.28: the session window is about to close (or its session
+  // went away): close the display windows it opened in "windows" mode now
+  // (Sciter remote.rs detached -> close_all_display_windows). The list is
+  // emptied FIRST, so the windows closing report back to nothing: no switch
+  // to "all", and the saved mode of this peer stays "windows".
+  Future<void> closeDisplayWindowsNow() async {
+    // Final for this instance: _enterWindows must not open windows after it.
+    _closing = true;
+    if (mode.value != windows) return;
+    final displays = _openedDisplayWindows;
+    _openedDisplayWindows = [];
+    if (displays.isEmpty) return;
+    await _sendCloseDisplaySessions(displays);
+    // TBFDesk 1.4.28: repeat the close like _closeDisplayWindows does: a
+    // display window still coming up (opened through the main window, or a
+    // re-used hidden one) misses the first close and would then stream and
+    // control the remote with no session window. This window is only hidden
+    // on close, so the timers still run. Not awaited: the close must not wait.
+    // Skipped while a NEW session of this peer in this (re-used) window is in
+    // "windows": the close matches peer id + opener window + display only,
+    // and would hit that session's display windows (no per-session token is
+    // carried to the display windows).
+    for (final ms in [1500, 4000]) {
+      Future.delayed(Duration(milliseconds: ms), () async {
+        final cur = _byPeer[ffi.id];
+        if (cur == null || identical(cur, this) || cur.mode.value != windows) {
+          await _sendCloseDisplaySessions(displays);
+        }
+      });
+    }
   }
 
   Future<void> _closeDisplayWindows() async {

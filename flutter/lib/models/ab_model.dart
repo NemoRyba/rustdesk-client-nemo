@@ -63,6 +63,11 @@ class AbModel {
 
   RxBool get currentAbLoading => current.abLoading;
   bool get currentAbEmpty => current.peers.isEmpty && current.tags.isEmpty;
+  // TBFDesk 1.4.28: true once the server answered /api/ab/get with a book (G24). Until
+  // then the pane shows only the progress bar, like Sciter, whose refreshCurrentUser
+  // sets abLoading before /api/currentUser runs (index.tis) and whose ab.tis render
+  // shows only the progress while loading: no peers, no "shared no computers" hint.
+  final RxBool nemoAnswered = false.obs;
   final _listPullError = ''.obs;
   RxString get abPullError =>
       _listPullError.value.isNotEmpty ? _listPullError : current.pullError;
@@ -117,10 +122,24 @@ class AbModel {
         }
         final abv = bind.mainGetOptionSync(key: _kNemoAbVersionOption).trim();
         if (abv.isNotEmpty && abv != _nemoLastAbVersion) {
-          if (_nemoLastAbVersion != null) {
+          if (_nemoLastAbVersion == null) {
+            _nemoLastAbVersion = abv;
+          } else if (gFFI.userModel.networkError.isNotEmpty) {
+            // TBFDesk 1.4.28: Sciter's getAb has no network-error guard, so a bump
+            // after the server came back reloads the book; pullAb would return
+            // without a word. refreshCurrentUser clears the error and reloads the
+            // book; once per version, so an unreachable server is not asked every
+            // 3 s. The bump stays pending until a pull really starts.
+            if (_nemoAbRefreshTriedVersion != abv) {
+              _nemoAbRefreshTriedVersion = abv;
+              gFFI.userModel.refreshCurrentUser();
+            }
+          } else {
+            // TBFDesk 1.4.28: pullAb records the version when it really starts; a
+            // pull already running keeps the bump pending for the next tick (it
+            // used to be consumed unanswered).
             pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
           }
-          _nemoLastAbVersion = abv;
         }
       });
     }
@@ -128,6 +147,8 @@ class AbModel {
 
   // TBFDesk: A21 - last observed "nemo-ab-version" (null = not observed yet).
   String? _nemoLastAbVersion;
+  // TBFDesk 1.4.28: the version a sign-in refresh was last tried for (network error).
+  String? _nemoAbRefreshTriedVersion;
 
   reset() async {
     print("reset ab model");
@@ -135,6 +156,7 @@ class AbModel {
     _currentName.value = '';
     _listPullError.value = '';
     _pulledOnce = false;
+    nemoAnswered.value = false; // TBFDesk 1.4.28: the next book is unconfirmed
     await bind.mainClearAb();
     listInitialized = false;
   }
@@ -155,12 +177,39 @@ class AbModel {
       {required ForcePullAb? force, required bool quiet}) async {
     if (bind.isDisableAb()) return;
     if (!gFFI.userModel.isLogin) return;
-    if (gFFI.userModel.networkError.isNotEmpty) return;
+    if (gFFI.userModel.networkError.isNotEmpty) {
+      // TBFDesk 1.4.28: the server cannot confirm the book now. Retry clears the
+      // network error at once, and the pane must then show only the progress bar
+      // until the server answers (Sciter refreshCurrentUser: abLoading), not this
+      // book again nor an empty one with the ACL hint.
+      if (kNemoTbfAb) nemoAnswered.value = false;
+      // TBFDesk 1.4.28: fail closed (G24). No load has run yet, so a book in memory
+      // can only come from a cache; it is not offered (ID-box suggestions) while the
+      // server cannot confirm it. Sciter keeps no cache: its book stays empty behind
+      // the error (index.tis refreshCurrentUser). Kept as a guard: loadCache no
+      // longer reads the cache with the TBF book.
+      if (kNemoTbfAb && !_pulledOnce && addressbooks.isNotEmpty) {
+        for (final ab in addressbooks.values) {
+          ab.tags.clear();
+          ab.tagColors.clear();
+          ab.peers.clear();
+        }
+        _callbackPeerUpdate();
+        _refreshTab();
+      }
+      return;
+    }
     if (_pulling) return;
     if (force == null && _pulledOnce) {
       return;
     }
     _pulling = true;
+    // TBFDesk 1.4.28: this pull answers every "nemo-ab-version" bump seen so far
+    // (A21 timer above), whoever started it.
+    if (_nemoLastAbVersion != null) {
+      final abv = bind.mainGetOptionSync(key: _kNemoAbVersionOption).trim();
+      if (abv.isNotEmpty) _nemoLastAbVersion = abv;
+    }
     if (!quiet) {
       _listPullError.value = '';
       current.pullError.value = '';
@@ -237,7 +286,9 @@ class AbModel {
         }
       } catch (e) {
         debugPrint("pull ab list error: $e");
-        _setListPullError(e, quiet: quiet);
+        // TBFDesk 1.4.28: recorded even for a quiet pull: until the server answered,
+        // the pane shows only the progress bar and needs an error to end it.
+        _setListPullError(e, quiet: quiet && !kNemoTbfAb);
       }
     } else if (listInitialized &&
         (!current.initialized || force == ForcePullAb.current)) {
@@ -680,8 +731,14 @@ class AbModel {
       _cacheLoadOnceFlag = true;
       final access_token = bind.mainGetLocalOption(key: 'access_token');
       if (access_token.isEmpty) return;
+      // TBFDesk 1.4.28: the disk cache is not read with the TBF book (G24): Sciter
+      // keeps no cache and shows nothing until the server answered, and a cached
+      // book would be offered (ID-box suggestions) before the server confirmed it.
+      if (kNemoTbfAb) return;
       final cache = await bind.mainLoadAb();
-      if (currentAbLoading.value) return;
+      // TBFDesk 1.4.28: nor once a pull ran or is running: a cache read that ends
+      // after a failed pull would bring back the book that pull withheld (G24).
+      if (currentAbLoading.value || _pulling || _pulledOnce) return;
       final data = jsonDecode(cache);
       if (data == null || data['access_token'] != access_token) return;
       _deserializeCache(data);
@@ -1140,6 +1197,8 @@ class LegacyAb extends BaseAb {
         tags.clear();
         tagColors.clear();
         peers.clear();
+        pullError.value = ''; // TBFDesk 1.4.28: loaded (see the catch below)
+        gFFI.abModel.nemoAnswered.value = true;
         return true;
       }
       Map<String, dynamic> json = _jsonDecodeRespMap(text, statusCode);
@@ -1188,13 +1247,23 @@ class LegacyAb extends BaseAb {
         }
       }
       _deserialize(norm);
+      pullError.value = ''; // TBFDesk 1.4.28: loaded (see the catch below)
+      gFFI.abModel.nemoAnswered.value = true;
       ret = true;
     } catch (err) {
       debugPrint('nemo pull ab err: $err');
-      if (!quiet) {
-        pullError.value =
-            '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
-      }
+      // TBFDesk 1.4.28: fail closed like Sciter (ab.tis handleAbError: the reason and
+      // Retry instead of the list). A book that was refused, unreachable or could not
+      // be unsealed is not left usable -- not the previous one, nor the disk cache
+      // loaded at start (it is removed, so the next start does not show it either).
+      // The reason is shown even for a quiet pull, since the list is now empty.
+      tags.clear();
+      tagColors.clear();
+      peers.clear();
+      gFFI.abModel.nemoAnswered.value = false;
+      pullError.value =
+          '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
+      await bind.mainClearAb();
       // TBFDesk: the server answers a revoked sign-in (user disabled, targets or
       // admin flag changed) with HTTP 200 + {"error": "Invalid token"}: sign out,
       // so the sign-in prompt replaces a stale address book (Sciter ab.tis getAb).

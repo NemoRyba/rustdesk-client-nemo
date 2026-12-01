@@ -208,15 +208,34 @@ class _PeersViewState extends State<_PeersView>
                       color: Theme.of(context).tabBarTheme.labelColor,
                     ),
                   ).paddingOnly(bottom: 8),
-                Text(
-                  translate(
-                    _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
+                // TBFDesk 1.4.28: the B5 ACL hint only for a book the server
+                // answered with no peers (Sciter ab.tis), not during a load, before
+                // the server answered (/api/currentUser still running) or next to a
+                // load error.
+                if (widget.peers.loadEvent == LoadEvent.addressBook)
+                  Obx(() => gFFI.abModel.currentAbLoading.value ||
+                          gFFI.abModel.abPullError.value.isNotEmpty ||
+                          (kNemoTbfAb && !gFFI.abModel.nemoAnswered.value)
+                      ? const SizedBox.shrink()
+                      : Text(
+                          translate(
+                            _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
+                          ),
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: Theme.of(context).tabBarTheme.labelColor,
+                          ),
+                        ))
+                else
+                  Text(
+                    translate(
+                      _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
+                    ),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Theme.of(context).tabBarTheme.labelColor,
+                    ),
                   ),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: Theme.of(context).tabBarTheme.labelColor,
-                  ),
-                ),
               ],
             ),
           );

@@ -114,6 +114,12 @@ class _RemotePageState extends State<RemotePage>
       widget.display != null &&
       widget.display != kAllDisplayValue;
 
+  // TBFDesk 1.4.28: a display window names the remote display it shows over
+  // the picture for 4 s after the first frame (Sciter remote.rs
+  // display_window_html #hint, the same text as its window title).
+  final _nemoDisplayHint = false.obs;
+  Timer? _nemoDisplayHintTimer;
+
   _RemotePageState(String id) {
     _initStates(id);
   }
@@ -188,6 +194,17 @@ class _RemotePageState extends State<RemotePage>
     // Register callback to cancel debounce timer when relative mouse mode is disabled
     _ffi.inputModel.onRelativeMouseModeDisabled =
         _cancelPointerLockCenterDebounceTimer;
+
+    // TBFDesk 1.4.28: the display window's name hint, see _nemoDisplayHint.
+    if (_isNemoDisplayWindow) {
+      _ffi.imageModel.addCallbackOnFirstImage((String _) {
+        if (!mounted) return;
+        _nemoDisplayHint.value = true;
+        _nemoDisplayHintTimer?.cancel();
+        _nemoDisplayHintTimer = Timer(const Duration(seconds: 4),
+            () => _nemoDisplayHint.value = false);
+      });
+    }
 
     // TBFDesk: the display mode last chosen for this peer, once the first
     // peer info is in (new sessions only, not tab -> window moves).
@@ -336,6 +353,7 @@ class _RemotePageState extends State<RemotePage>
 
     _pointerLockCenterDebounceTimer?.cancel();
     _pointerLockCenterDebounceTimer = null;
+    _nemoDisplayHintTimer?.cancel();
     // TBFDesk: display modes (R4).
     _nemoDisplayModeRestore?.dispose();
     NemoDisplayMode.remove(_ffi);
@@ -403,6 +421,9 @@ class _RemotePageState extends State<RemotePage>
           },
           setRemoteState: setState,
           nemoDisplayWindow: _isNemoDisplayWindow,
+          // TBFDesk 1.4.28: where "all displays in one window" is sent from a
+          // display window (Sciter remote.rs #b-all -> main_action("all")).
+          nemoOpenerWindowId: _isNemoDisplayWindow ? widget.tabWindowId : null,
         );
 
     bodyWidget() {
@@ -624,6 +645,9 @@ class _RemotePageState extends State<RemotePage>
                       _ffi.textureModel.updateCurrentDisplay(peerDisplay.value);
                       // TBFDesk: re-lay out when "span" starts / ends (R4).
                       _ffi.ffiModel.nemoSpan.value;
+                      // TBFDesk 1.4.28: ... and when the picked displays change
+                      // (packed "all" tiles, Sciter remote.tis layoutViewAll).
+                      _ffi.ffiModel.nemoShownTick.value;
                       return ImagePaint(
                         id: widget.id,
                         zoomCursor: _zoomCursor,
@@ -659,6 +683,31 @@ class _RemotePageState extends State<RemotePage>
             QualityMonitor(_ffi.qualityMonitorModel), null, null),
       ),
     );
+    // TBFDesk 1.4.28: "<id> – Display N" over a display window's picture for
+    // 4 s (Sciter remote.rs display_window_html #hint).
+    if (_isNemoDisplayWindow) {
+      paints.add(Positioned(
+        top: 10,
+        left: 12,
+        child: IgnorePointer(
+          child: Obx(() => _nemoDisplayHint.isFalse
+              ? const Offstage()
+              : Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.55),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    '${DesktopTab.tablabelGetter(widget.id).value} – '
+                    '${translate('nemo_display')} ${widget.display! + 1}',
+                    style: const TextStyle(color: Color(0xFFBBBBBB)),
+                  ),
+                )),
+        ),
+      ));
+    }
     return Stack(
       children: paints,
     );
@@ -772,6 +821,12 @@ class _ImagePaintState extends State<ImagePaint> {
     mouseRegion({child}) => Obx(() {
           double getCursorScale() {
             var c = Provider.of<CanvasModel>(context);
+            // TBFDesk 1.4.28: with tiles (a packed display subset, span) the
+            // picture is drawn at the tile's fit, not at the canvas scale.
+            final tiles = widget.ffi.ffiModel.nemoSpanTiles();
+            final s = (tiles != null && tiles.isNotEmpty)
+                ? tiles.first.rect.width / tiles.first.remote.width
+                : c.scale;
             var cursorScale = 1.0;
             if (isWindows) {
               // debug win10
@@ -814,6 +869,8 @@ class _ImagePaintState extends State<ImagePaint> {
         });
     // TBFDesk: exact "span" (R4): every remote display on its own local
     // monitor, whatever the view style; no scrolling, nothing to pan.
+    // TBFDesk 1.4.28: also a picked subset in "all", packed side by side and
+    // fitted (Sciter remote.tis layoutViewAll), see FfiModel.nemoSpanTiles.
     final spanTiles = widget.ffi.ffiModel.nemoSpanTiles();
     if (spanTiles != null) {
       if (c.size.width <= 0 || c.size.height <= 0) return Container();
@@ -1089,6 +1146,7 @@ class CursorPaint extends StatelessWidget {
 
     // TBFDesk: exact "span" (R4): draw the remote cursor in the tile of the
     // display it is on, scaled like that tile when the cursor is zoomed.
+    // TBFDesk 1.4.28: the packed subset tiles of "all" go the same way.
     final spanTiles = c.parent.target?.ffiModel.nemoSpanTiles();
     if (spanTiles != null) {
       final rx = m.nemoRemoteX;

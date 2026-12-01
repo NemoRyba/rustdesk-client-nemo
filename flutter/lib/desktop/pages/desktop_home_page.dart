@@ -237,11 +237,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                   ),
                   Flexible(
                     child: GestureDetector(
-                      onDoubleTap: () {
-                        Clipboard.setData(
-                            ClipboardData(text: model.serverId.text));
-                        showToast(translate("Copied"));
-                      },
+                      onDoubleTap: () =>
+                          _nemoCopyToClipboard(model.serverId.text),
                       child: TextFormField(
                         controller: model.serverId,
                         readOnly: true,
@@ -262,6 +259,24 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         ],
       ),
     );
+  }
+
+  // TBFDesk 1.4.28: copy the ID / one-time password and say "Copied" only when the
+  // clipboard took it; a failure shows the Sciter error box (nemoCopyToClipboard:
+  // 'Copy to clipboard' + nemo_copy_failed + reason, and no "Copied").
+  // Note: Flutter's Clipboard.setData reports a failure on Windows; the Linux (GTK)
+  // embedder does not, so there a failure still goes unnoticed (needs an FFI).
+  Future<void> _nemoCopyToClipboard(String text) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } catch (e) {
+      msgBoxCommon(gFFI.dialogManager, 'Copy to clipboard',
+          Text('${translate('nemo_copy_failed')} $e'), [
+        dialogButton('OK', onPressed: () => gFFI.dialogManager.dismissAll())
+      ]);
+      return;
+    }
+    showToast(translate("Copied"));
   }
 
   // TBFDesk (A7): ⋮ opens a small menu: Settings…, Open log folder, Copy recent log.
@@ -298,7 +313,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         break;
       case 'open-log':
         final err = await bind.mainNemoOpenLogFolder();
-        if (err.isNotEmpty) showToast('${translate('Failed')}: $err');
+        // TBFDesk 1.4.28: an error box titled "Open log folder" that stays, as Sciter
+        // (msgbox 'custom-error'), not a passing toast.
+        if (err.isNotEmpty) {
+          msgBoxCommon(gFFI.dialogManager, 'Open log folder', Text(err), [
+            dialogButton('OK', onPressed: () => gFFI.dialogManager.dismissAll())
+          ]);
+        }
         break;
       case 'copy-log':
         await _nemoCopyRecentLog();
@@ -407,7 +428,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     return Builder(builder: (context) => InkWell(
       onTap: () => _showNemoMoreMenu(context),
       child: Tooltip(
-        message: translate('Settings'),
+        // TBFDesk 1.4.28: 'Menu' like Sciter's #open-settings title -- the ⋮ opens a
+        // menu (Settings, log folder, recent log), not Settings directly.
+        message: translate('Menu'),
         child: Obx(
           () => CircleAvatar(
             radius: 15,
@@ -442,16 +465,20 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     final textColor = Theme.of(context).textTheme.titleLarge?.color;
     // TBFDesk: not while the "disable local password" policy would refuse it
     // (Sciter PasswordEyeArea shows "-" then too).
+    // TBFDesk 1.4.28: nor while the service is stopped -- Sciter nemoOtpHidden() has a
+    // stop-service term, and PasswordEyeArea then shows "-" without the copy and
+    // refresh icons (the field already showed "-", the icons stayed).
     final showOneTime = model.approveMode != 'click' &&
         model.verificationMethod != kUsePermanentPassword &&
-        !model.localPasswordDisabled;
+        !model.localPasswordDisabled &&
+        !svcStopped.value;
     // FT-04 / P7: double-click on the field or the copy icon (as Sciter and Android).
     // Copying only puts the text on the clipboard; it never changes the password.
     void copyOneTimePassword() {
       final text = model.serverPasswd.text.trim();
       if (!showOneTime || text.isEmpty || text == '-') return;
-      Clipboard.setData(ClipboardData(text: text));
-      showToast(translate("Copied"));
+      // TBFDesk 1.4.28: failure reported as in Sciter (see _nemoCopyToClipboard).
+      _nemoCopyToClipboard(text);
     }
 
     final passwordField = TextFormField(
@@ -716,17 +743,21 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     final text =
         translate(auto ? 'nemo_update_ready_auto' : 'nemo_update_ready_admin')
             .replaceAll('{}', version);
+    // TBFDesk 1.4.28: shown even under hide-help-cards (a policy can push it); Sciter
+    // renders <UpdateMe/> whenever an update is offered and never reads that option.
     if (!auto) {
-      return buildInstallCard('Status', text, '', () {});
+      return buildInstallCard('Status', text, '', () {},
+          ignoreHideHelpCards: true);
     }
     if (_nemoUpdateRequested) {
       return buildInstallCard('Status',
-          '$text\n\n${translate('nemo_update_requested')}', '', () {});
+          '$text\n\n${translate('nemo_update_requested')}', '', () {},
+          ignoreHideHelpCards: true);
     }
     return buildInstallCard('Status', text, 'nemo_update_install_now', () {
       bind.mainNemoUpdateNow();
       setState(() => _nemoUpdateRequested = true);
-    });
+    }, ignoreHideHelpCards: true);
   }
 
   Widget buildInstallCard(String title, String content, String btnText,
@@ -735,8 +766,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       String? help,
       String? link,
       bool? closeButton,
-      String? closeOption}) {
-    if (bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y' &&
+      String? closeOption,
+      bool ignoreHideHelpCards = false}) {
+    if (!ignoreHideHelpCards &&
+        bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y' &&
         content != 'install_daemon_tip') {
       return const SizedBox();
     }
@@ -865,6 +898,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         svcStopped.value = v;
         setState(() {});
       }
+      // TBFDesk 1.4.28: a withdrawn or superseded update offer drops the banner within
+      // a second, as Sciter (checkConnectStatus polls get_software_update_url every
+      // 1 s). Rust pushes check_software_update_finish only when an offer is MADE, so
+      // without this the card stayed, with an empty version, until a restart.
+      // mainGetNewVersion is empty exactly when the offer (version and url) is cleared.
+      if (stateGlobal.updateUrl.value.isNotEmpty &&
+          bind.mainGetNewVersion().isEmpty) {
+        _nemoUpdateRequested = false;
+        stateGlobal.updateUrl.value = '';
+      }
       if (watchIsCanScreenRecording) {
         if (bind.mainIsCanScreenRecording(prompt: false)) {
           watchIsCanScreenRecording = false;
@@ -903,6 +946,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }
     });
     Get.put<RxBool>(svcStopped, tag: 'stop-service');
+    // TBFDesk 1.4.28: the 'Privacy mode' default for new sessions is gone from
+    // Settings (Sciter offers privacy mode nowhere: no driver ships, it only errors),
+    // so a default ticked before could no longer be unticked -- clear it once.
+    if (bind.mainGetUserDefaultOption(key: kOptionPrivacyMode) == 'Y' &&
+        isOptionFixed(kOptionPrivacyMode) != true) {
+      bind.mainSetUserDefaultOption(
+          key: kOptionPrivacyMode, value: defaultOptionNo);
+    }
     rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
 
     screenToMap(window_size.Screen screen) => {

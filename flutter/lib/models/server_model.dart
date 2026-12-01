@@ -114,7 +114,20 @@ class ServerModel with ChangeNotifier {
   }
 
   setTemporaryPasswordLength(String length) async {
+    // TBFDesk 1.4.28: a new length takes effect at once, like Sciter (Settings 'tpl':
+    // old = option || '6'; rotate when it changed) and the Android length dialog.
+    // Before, the poll below skipped the first change away from an unset length, so
+    // the old 6-character password stayed until the next rotation.
+    final cur = await bind.mainGetOption(key: "temporary-password-length");
+    final old = ["6", "8", "10"].contains(cur) ? cur : "6";
     await bind.mainSetOption(key: "temporary-password-length", value: length);
+    if (length != old) {
+      await bind.mainUpdateTemporaryPassword();
+      // The poll (updatePasswordModel) now sees no change and does not rotate a
+      // second time; a length changed elsewhere (policy) still rotates there.
+      _temporaryPasswordLength = length;
+      notifyListeners();
+    }
   }
 
   setApproveMode(String mode) async {

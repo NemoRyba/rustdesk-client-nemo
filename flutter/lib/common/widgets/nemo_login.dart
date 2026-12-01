@@ -15,6 +15,7 @@ import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/login.dart'
     show verificationCodeDialog;
 import 'package:flutter_hbb/common/widgets/nemo_import_dialog.dart';
+import 'package:flutter_hbb/common/widgets/nemo_gate.dart' show nemoVersionAndBuild;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
@@ -268,6 +269,10 @@ Future<String> _nemoGateServerValue() async {
 
 /// Save the gate's server field: ID server, api-server and management server.
 /// An existing api-server on the same host is kept (its port can't be guessed).
+/// TBFDesk 1.4.28: intended deviation from Sciter's nemoApplyGateServer, which always
+/// overwrites custom-rendezvous-server with the bare host and so drops a provisioned
+/// ID server's non-default port. Here a same-host ID server (and its port) is kept.
+/// Do not "fix" this back to the Sciter rule (Sciter retires with 1.4.28).
 Future<void> _nemoApplyGateServer(String val) async {
   val = val.trim();
   if (val.isEmpty) return;
@@ -609,12 +614,8 @@ class _NemoBuildId extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: translate(
-          'Identifies the exact running build (git commit and date).'),
-      child: Text('Build ${bind.mainGetBuildId()}',
-          style: const TextStyle(fontSize: 11, color: Color(0xCC8A94A0))),
-    );
+    return nemoVersionAndBuild(bind.mainGetBuildId(),
+        const TextStyle(fontSize: 11, color: Color(0xCC8A94A0)));
   }
 }
 
@@ -757,7 +758,9 @@ class _NemoLoginCardState extends State<_NemoLoginCard> {
   Future<void> _submit() async {
     if (_busy) return;
     final name = _user.text.trim();
-    final pass = _pass.text;
+    // TBFDesk 1.4.28: trimmed before it is sealed and sent, like Sciter's nemoGateSubmit
+    // (a pasted password with a stray leading/trailing space signs in on both UIs).
+    final pass = _pass.text.trim();
     if (name.isEmpty) {
       setState(() => _error = translate('Username missed'));
       _userFocus.requestFocus();

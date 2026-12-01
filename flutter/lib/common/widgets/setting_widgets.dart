@@ -230,7 +230,9 @@ List<(String, String)> otherDefaultSettings() {
     if (isDesktop) ('Enable file copy and paste', kOptionEnableFileCopyPaste),
     ('Disable clipboard', kOptionDisableClipboard),
     ('Lock after session end', kOptionLockAfterSessionEnd),
-    ('Privacy mode', kOptionPrivacyMode),
+    // TBFDesk 1.4.28: no 'Privacy mode' default for new sessions. Sciter removed
+    // privacy mode everywhere (header.tis: no driver ships, it only ever produced an
+    // error); ticked here, every new session asked the peer for it at its first frame.
     ('True color (4:4:4)', kOptionI444),
     ('Reverse mouse wheel', kKeyReverseMouseWheel),
     ('swap-left-right-mouse', kOptionSwapLeftRightMouse),

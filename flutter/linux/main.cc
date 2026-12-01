@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <stdlib.h>
 #include "my_application.h"
 
 #define RUSTDESK_LIB_PATH "librustdesk.so"
@@ -33,10 +34,31 @@ bool flutter_rustdesk_core_main() {
    return core_main();
 }
 
+// TBFDesk 1.4.28: on a Wayland desktop (Ubuntu 26.04 has no X11 session) run the Flutter
+// windows under XWayland, as the Sciter UI does since 1.4.24 (src/ui.rs
+// prefer_xwayland_for_sciter). Native Wayland lets no application place its own windows:
+// "windows" mode stacked every display window on one monitor, "span" landed wherever the
+// compositor put it, and the connection-manager window (--cm, same binary) could neither go
+// to the top right nor stay on top (lab, Ubuntu 26.04 GNOME, two monitors, 2026-12-01).
+// Only when an X server (XWayland) is there and nobody chose a backend;
+// TBFDESK_NATIVE_WAYLAND=1 keeps native Wayland. Must run before GTK starts.
+static void tbfdesk_prefer_xwayland() {
+  auto set = [](const char* k) {
+    const char* v = getenv(k);
+    return v != nullptr && v[0] != '\0';
+  };
+  if (!set("WAYLAND_DISPLAY") || !set("DISPLAY") || set("GDK_BACKEND") ||
+      set("TBFDESK_NATIVE_WAYLAND")) {
+    return;
+  }
+  setenv("GDK_BACKEND", "x11", 1);
+}
+
 int main(int argc, char** argv) {
   if (!flutter_rustdesk_core_main()) {
       return 0;
   }
+  tbfdesk_prefer_xwayland();
   for (int i = 0; i < argc; i++) {
     if (strcmp(argv[i], "--cm") == 0) {
       gIsConnectionManager = true;

@@ -6,7 +6,6 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/common/nemo_policy.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/nemo_import_dialog.dart';
 import 'package:flutter_hbb/common/widgets/nemo_lang_flag.dart';
@@ -441,22 +440,30 @@ class _GeneralState extends State<_General> {
     }
 
     final isOptFixed = isOptionFixed(kCommConfKeyTheme);
-    return _Card(title: 'Theme', tip: _nemoTip('allow-darktheme'), children: [
-      _Radio<String>(context,
-          value: 'light',
-          groupValue: current,
-          label: 'Light',
-          onChanged: isOptFixed ? null : onChanged),
-      _Radio<String>(context,
-          value: 'dark',
-          groupValue: current,
-          label: 'Dark',
-          onChanged: isOptFixed ? null : onChanged),
-      _Radio<String>(context,
-          value: 'system',
-          groupValue: current,
-          label: 'Follow System',
-          onChanged: isOptFixed ? null : onChanged),
+    // TBFDesk 1.4.28: one tip per choice, as Sciter's theme-light/-dark/-system rows,
+    // instead of the card-wide "dark" tip, which was wrong for Light and Follow System.
+    return _Card(title: 'Theme', children: [
+      _nemoTipped(
+          _nemoTip('theme-light'),
+          _Radio<String>(context,
+              value: 'light',
+              groupValue: current,
+              label: 'Light',
+              onChanged: isOptFixed ? null : onChanged)),
+      _nemoTipped(
+          _nemoTip('theme-dark'),
+          _Radio<String>(context,
+              value: 'dark',
+              groupValue: current,
+              label: 'Dark',
+              onChanged: isOptFixed ? null : onChanged)),
+      _nemoTipped(
+          _nemoTip('theme-system'),
+          _Radio<String>(context,
+              value: 'system',
+              groupValue: current,
+              label: 'Follow System',
+              onChanged: isOptFixed ? null : onChanged)),
     ]);
   }
 
@@ -1267,6 +1274,10 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                               await model.setVerificationMethod(
                                   passwordKeys[passwordValues.indexOf(value)]);
                               await model.updatePasswordModel();
+                              // TBFDesk 1.4.28: a password set on the way shows
+                              // "Clear permanent password" at once (Sciter
+                              // nemoRefreshPwUi).
+                              if (mounted) setState(() {});
                             }
 
                             if (value ==
@@ -1416,7 +1427,14 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             if (usePassword && !isChangePermanentPasswordDisabled())
               _nemoTipped(
                   _nemoTip('set-permanent-password'),
-                  _SubButton('Set permanent password', setPasswordDialog,
+                  // TBFDesk 1.4.28: rebuild after a password was set, so
+                  // "Clear permanent password" appears at once (Sciter
+                  // nemoRefreshPwUi re-renders the open Settings dialog).
+                  _SubButton(
+                      'Set permanent password',
+                      () => setPasswordDialog(notEmptyCallback: () {
+                            if (mounted) setState(() {});
+                          }),
                       permEnabled && !locked)),
             if (usePassword &&
                 !isChangePermanentPasswordDisabled() &&
@@ -1593,7 +1611,11 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                 ],
               )),
         ),
-        onTap: enabled && !isOptFixed
+        // TBFDesk 1.4.28: an admin-fixed whitelist still opens, read-only
+        // (changeWhiteList disables the field and drops Clear/OK), so the user
+        // can see which addresses the policy allows -- as Sciter
+        // open_whitelist_dialog does. The row stays greyed.
+        onTap: enabled
             ? () {
                 onChanged(!hasWhitelist.value);
               }
@@ -1750,21 +1772,11 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
   @override
   bool get wantKeepAlive => true;
   bool locked = !isWeb && bind.mainIsInstalled();
-  // TBFDesk: server settings locked by the exe name (licence present)
-  bool _exeServerLocked = false;
+  // TBFDesk 1.4.28: the exe-name server lock is no longer cached in initState; it is
+  // read on every build (see network()), so an import that overrides the exe name
+  // drops "(locked)" at once.
 
   final scrollController = ScrollController();
-
-  @override
-  void initState() {
-    super.initState();
-    // TBFDesk: same check as the Sciter UI (nemoExeServerSettingsLocked).
-    nemoExeServerSettingsLocked().then((v) {
-      if (mounted && v != _exeServerLocked) {
-        setState(() => _exeServerLocked = v);
-      }
-    });
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -1791,9 +1803,15 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
     final hideWebSocket = isWeb ||
         bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y';
 
-    if (hideServer && hideProxy && hideWebSocket) {
+    // TBFDesk 1.4.28: Sciter shows "Import setup string or device key" (and Disable
+    // UDP / insecure TLS) whatever hide-server/proxy/websocket-settings say, so the
+    // card is only dropped on web, where none of those rows exist.
+    if (hideServer && hideProxy && hideWebSocket && isWeb) {
       return Offstage();
     }
+    // TBFDesk 1.4.28: read on every build, like Sciter (nemoExeServerSettingsLocked()
+    // in each render; the import dialog ends with app.update()). Cheap SyncReturn.
+    final exeServerLocked = !isWeb && bind.mainNemoExeServerLocked();
 
     // Helper function to create network setting ListTiles
     Widget listTile({
@@ -1887,7 +1905,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                   icon: Icons.dns_outlined,
                   title: 'ID/Relay Server',
                   // TBFDesk: "(locked)" when locked by exe name or management
-                  titleSuffix: (_exeServerLocked ||
+                  titleSuffix: (exeServerLocked ||
                           nemoManagementServerSettingsLocked())
                       ? ' (${translate('locked')})'
                       : '',
@@ -1906,7 +1924,8 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                   onTap: () => _nemoManagementDialog(() => setState(() {})),
                 ),
               // TBFDesk: import a setup string or a bare device key
-              if (!isWeb) divider,
+              // TBFDesk 1.4.28: first row when the server rows are hidden.
+              if (!isWeb && !hideServer) divider,
               if (!isWeb)
                 listTile(
                   icon: Icons.key_outlined,
@@ -1941,8 +1960,9 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                     } else {
                       return Column(
                         children: [
-                          if (!hideServer || !hideProxy || !hideWebSocket)
-                            divider,
+                          // TBFDesk 1.4.28: the Import row (always shown off
+                          // web) sits above, so the divider is always needed.
+                          divider,
                           switchWidget(
                               Icons.no_encryption_outlined,
                               'Allow insecure TLS fallback',
@@ -3414,6 +3434,10 @@ const Map<String, String> _kNemoSettingTips = {
   'share-rdp':
       'Share Windows Remote Desktop (RDP) sessions through TBFDesk.',
   'allow-darktheme': 'Use the dark color scheme for the app.',
+  // TBFDesk 1.4.28: Sciter's per-choice theme tips (NEMO_SETTING_TIPS).
+  'theme-light': 'Always use the light color scheme for the app.',
+  'theme-dark': 'Always use the dark color scheme for the app.',
+  'theme-system': 'Use the light or dark color scheme your desktop is set to.',
   'allow-sync-clipboard-between-sessions':
       'Text or images copied in one remote session are also sent to the clipboard of your other connected sessions.',
   'audio':
@@ -3587,6 +3611,9 @@ void _nemoManagementDialog(VoidCallback onChanged) {
   final enabledFixed = isOptionFixed(kNemoOptionManagementEnabled) == true;
   final serverFixed = isOptionFixed(kNemoOptionManagementServer) == true;
   final publicKeyFixed = isOptionFixed(kNemoOptionManagementPublicKey) == true;
+  // TBFDesk 1.4.28: Sciter (open_nemo_management_dialog) says why the fields are
+  // grey once a policy locked them, and its OK writes nothing then.
+  final managed = enabledFixed || serverFixed || publicKeyFixed;
   final serverCtrl = TextEditingController(text: oldServer);
   final publicKeyCtrl = TextEditingController(text: oldPublicKey);
   var enabled = oldEnabled;
@@ -3690,6 +3717,13 @@ void _nemoManagementDialog(VoidCallback onChanged) {
                 ],
               ),
             ),
+            // TBFDesk 1.4.28: the Sciter note under the checkbox when locked.
+            if (managed)
+              Opacity(
+                opacity: 0.7,
+                child: Text(
+                    translate('This value is managed by your administrator.')),
+              ).marginOnly(top: 6),
             if (errMsg.isNotEmpty)
               Text(errMsg, style: const TextStyle(color: Colors.red))
                   .marginOnly(top: 8),
@@ -3698,11 +3732,15 @@ void _nemoManagementDialog(VoidCallback onChanged) {
           ],
         ),
       ),
+      // TBFDesk 1.4.28: locked = only Close, like the Alias dialog (Sciter's OK is
+      // a no-op then).
       actions: [
-        dialogButton('Cancel', onPressed: close, isOutline: true),
-        dialogButton('OK', onPressed: submit),
+        if (!managed)
+          dialogButton('Cancel', onPressed: close, isOutline: true),
+        dialogButton(managed ? 'Close' : 'OK',
+            onPressed: managed ? close : submit),
       ],
-      onSubmit: submit,
+      onSubmit: managed ? close : submit,
       onCancel: close,
     );
   });

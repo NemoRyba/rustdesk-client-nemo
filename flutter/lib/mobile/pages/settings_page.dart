@@ -698,7 +698,14 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         SettingsSection(title: Text(translate("Settings")), tiles: [
           if (!disabledSettings && !_hideNetwork && !_hideServer)
             SettingsTile(
-                title: Text(translate('ID/Relay Server')),
+                // TBFDesk 1.4.28: " (locked)" when the server is locked by the exe
+                // name or by management policy (Sciter MyIdMenu / Settings
+                // custom-server row, desktop titleSuffix).
+                title: Text(translate('ID/Relay Server') +
+                    ((bind.mainNemoExeServerLocked() ||
+                            nemoManagementServerSettingsLocked())
+                        ? ' (${translate('locked')})'
+                        : '')),
                 leading: Icon(Icons.cloud),
                 onPressed: (context) {
                   showServerSettings(gFFI.dialogManager, (callback) async {

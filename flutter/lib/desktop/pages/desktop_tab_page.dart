@@ -21,6 +21,9 @@ class DesktopTabPage extends StatefulWidget {
 
   static void onAddSetting(
       {SettingsTabKey initialPage = SettingsTabKey.general}) {
+    // TBFDesk 1.4.28: no Settings while a gate covers the window (Sciter renders only the
+    // gate card then). Also covers the ⋮ menu and DesktopSettingPage.switch2page.
+    if (nemoGateActive.value) return;
     try {
       DesktopTabController tabController = Get.find<DesktopTabController>();
       tabController.add(TabInfo(
@@ -40,6 +43,7 @@ class DesktopTabPage extends StatefulWidget {
 
 class _DesktopTabPageState extends State<DesktopTabPage> {
   final tabController = DesktopTabController(tabType: DesktopTabType.main);
+  Worker? _nemoGateWorker;
 
   _DesktopTabPageState() {
     RemoteCountState.init();
@@ -71,6 +75,15 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
   void initState() {
     super.initState();
     // HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+    // TBFDesk 1.4.28: a gate coming up (sign-out, require-login policy, stale session,
+    // claim refused, key removed) closes an open Settings tab, as Sciter's App.render
+    // drops its settings dialog behind the gate card. remove(), not closeBy(): closeBy
+    // asserts an onRemoved handler, which the main tab bar does not set.
+    _nemoGateWorker = ever<bool>(nemoGateActive, (gated) {
+      if (!gated) return;
+      tabController.remove(tabController.state.value.tabs
+          .indexWhere((tab) => tab.key == kTabLabelSettingPage));
+    });
   }
 
   /*
@@ -86,6 +99,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
   @override
   void dispose() {
     // HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
+    _nemoGateWorker?.dispose();
     Get.delete<DesktopTabController>();
 
     super.dispose();
@@ -98,15 +112,20 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
             backgroundColor: Theme.of(context).colorScheme.background,
             body: DesktopTab(
               controller: tabController,
-              tail: Offstage(
-                offstage: bind.isIncomingOnly() || bind.isDisableSettings(),
-                child: ActionIcon(
-                  message: 'Settings',
-                  icon: IconFont.menu,
-                  onTap: DesktopTabPage.onAddSetting,
-                  isClose: false,
-                ),
-              ),
+              // TBFDesk 1.4.28: no Settings icon while a gate covers the window.
+              tail: Obx(() {
+                final gated = nemoGateActive.value;
+                return Offstage(
+                  offstage:
+                      gated || bind.isIncomingOnly() || bind.isDisableSettings(),
+                  child: ActionIcon(
+                    message: 'Settings',
+                    icon: IconFont.menu,
+                    onTap: DesktopTabPage.onAddSetting,
+                    isClose: false,
+                  ),
+                );
+              }),
             )));
     return isMacOS || kUseCompatibleUiMode
         ? tabWidget

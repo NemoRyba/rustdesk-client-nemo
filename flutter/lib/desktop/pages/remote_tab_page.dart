@@ -76,8 +76,14 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           final ffi = remotePage.ffi;
           bind.setCurSessionId(sessionId: ffi.sessionId);
         }
-        WindowController.fromWindowId(params['windowId'])
-            .setTitle(getWindowNameWithId(id));
+        // TBFDesk 1.4.28: a display window says which remote display it
+        // shows, "<id> – Display N" (Sciter remote.tis enterWindows title).
+        final nemoSuffix = _nemoDisplaySuffix(id);
+        WindowController.fromWindowId(params['windowId']).setTitle(
+            nemoSuffix == null
+                ? getWindowNameWithId(id)
+                : '${DesktopTab.tablabelGetter(id).value} – $nemoSuffix'
+                    ' - ${getWindowName()}');
         UnreadChatCountState.find(id).value = 0;
       };
       tabController.add(TabInfo(
@@ -149,7 +155,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         ),
         selectedBorderColor: MyTheme.accent,
         pageViewBuilder: (pageView) => pageView,
-        labelGetter: DesktopTab.tablabelGetter,
+        // TBFDesk 1.4.28: display windows name their display, see below.
+        labelGetter: _nemoTabLabel,
         tabBuilder: (key, icon, label, themeConf) => Obx(() {
           final connectionType = ConnectionTypeState.find(key);
           if (!connectionType.isValid()) {
@@ -244,6 +251,31 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
               enableResizeEdges: subWindowManagerEnableResizeEdges,
               windowId: stateGlobal.windowId,
             ));
+  }
+
+  // TBFDesk 1.4.28: "Display N" for a tab opened for one display of a session
+  // that lives in another window (R4 "windows" mode, upstream display
+  // windows), as Sciter titles its display windows (remote.tis
+  // "<id> – nemo_display N"); null for any other tab. The tab key stays the
+  // peer id, so the alias / hostname lookup of the label is kept.
+  String? _nemoDisplaySuffix(String key) {
+    for (final tab in tabController.state.value.tabs) {
+      final page = tab.page;
+      if (tab.key != key || page is! RemotePage) continue;
+      final display = page.display;
+      if (page.tabWindowId != null &&
+          display != null &&
+          display != kAllDisplayValue) {
+        return '${translate('nemo_display')} ${display + 1}';
+      }
+    }
+    return null;
+  }
+
+  RxString _nemoTabLabel(String key) {
+    final label = DesktopTab.tablabelGetter(key);
+    final suffix = _nemoDisplaySuffix(key);
+    return suffix == null ? label : RxString('${label.value} – $suffix');
   }
 
   // Note: Some dup code to ../widgets/remote_toolbar
@@ -405,6 +437,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       }
     }
     if (connLength <= 1) {
+      await _nemoCloseDisplayWindows();
       tabController.clear();
       return true;
     } else {
@@ -416,9 +449,29 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         res = await closeConfirmDialog();
       }
       if (res) {
+        await _nemoCloseDisplayWindows();
         tabController.clear();
       }
       return res;
+    }
+  }
+
+  // TBFDesk 1.4.28: the session window is closing (confirmed): close the
+  // display windows its sessions opened in "windows" mode first, so they stop
+  // streaming and controlling the remote (Sciter remote.rs detached ->
+  // close_all_display_windows; display windows have the session window as
+  // parent there). Done before the tabs go: from their dispose the message
+  // may not get out before the window does. NemoDisplayMode.remove covers
+  // the other ways a session ends (tab close, Disconnect).
+  Future<void> _nemoCloseDisplayWindows() async {
+    for (final tab in List.of(tabController.state.value.tabs)) {
+      final page = tab.page;
+      if (page is! RemotePage) continue;
+      try {
+        await NemoDisplayMode.find(page.ffi)?.closeDisplayWindowsNow();
+      } catch (e) {
+        debugPrint('nemo display mode: closing display windows failed: $e');
+      }
     }
   }
 
@@ -521,6 +574,25 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
             displays.contains(page.display)) {
           tabController.remove(i);
         }
+      }
+    } else if (call.method ==
+        NemoDisplayMode.kWindowEventDisplayWindowAction) {
+      // TBFDesk 1.4.28: a display window of this window's "windows" mode asks
+      // for "all displays in one window" (Sciter remote.rs main_action("all")
+      // -> remote.tis nemoDisplayWindowAction -> setDisplayMode("all")).
+      // Not awaited: leaving "windows" closes the asking window.
+      final args = jsonDecode(call.arguments);
+      final nemo = NemoDisplayMode.findByPeerId(args['id'] as String);
+      if (args['action'] == NemoDisplayMode.all &&
+          nemo != null &&
+          nemo.mode.value == NemoDisplayMode.windows) {
+        Future.delayed(Duration.zero, () async {
+          await nemo.setMode(NemoDisplayMode.all);
+          windowOnTop(windowId());
+        });
+        returnValue = true;
+      } else {
+        returnValue = false;
       }
     } else if (call.method == kWindowEventNemoDisplayWindowClosed) {
       // TBFDesk: a window this one opened for a display was closed (R4).

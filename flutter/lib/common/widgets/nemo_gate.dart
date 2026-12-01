@@ -21,6 +21,19 @@ const Color kNemoAccent = Color(0xFF0B7285);
 
 enum _NemoGateState { none, noKey, claimPending, claimDenied, login }
 
+/// TBFDesk 1.4.28: true while a gate covers the desktop main window. Sciter's App.render
+/// then shows nothing but the gate card (no settings dialog), so desktop_tab_page.dart
+/// hides the tab bar's Settings icon, refuses to open the Settings tab and closes an
+/// open one. Desktop only (requireDeviceKey): the phone keeps Settings outside the gate.
+final RxBool nemoGateActive = false.obs;
+
+/// TBFDesk 1.4.28: Sciter's nemoIsLoggedIn() tests the stored access_token. The policy
+/// poll's stale-session self-heal clears that token (not userName) when the server no
+/// longer knows the session, and the sign-in gate must come back then.
+bool _nemoSignedIn() =>
+    gFFI.userModel.isLogin &&
+    bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
+
 _NemoGateState _currentGate({bool requireDeviceKey = true}) {
   // Mobile (FLUTTER-PORT §10 mobile 1): fleet is optional, a phone without a device key
   // is a normal standalone client; the claim and sign-in gates still apply.
@@ -30,7 +43,7 @@ _NemoGateState _currentGate({bool requireDeviceKey = true}) {
   final claim = bind.mainNemoClaimStatus().trim();
   if (claim == 'pending') return _NemoGateState.claimPending;
   if (claim == 'denied') return _NemoGateState.claimDenied;
-  if (nemoLoginRequired() && !gFFI.userModel.isLogin) {
+  if (nemoLoginRequired() && !_nemoSignedIn()) {
     return _NemoGateState.login;
   }
   return _NemoGateState.none;
@@ -52,12 +65,20 @@ class NemoGate extends StatefulWidget {
 class _NemoGateState2 extends State<NemoGate> {
   Timer? _timer;
   late _NemoGateState _gate;
+  // TBFDesk 1.4.28: the value last handed to nemoGateActive (desktop only).
+  bool? _publishedGated;
+  // TBFDesk 1.4.28: the previous 3 s tick already saw userName without an access_token.
+  bool _staleLoginSeen = false;
+  bool _resettingLogin = false;
 
   @override
   void initState() {
     super.initState();
     _gate = _currentGate(requireDeviceKey: widget.requireDeviceKey);
-    _timer = Timer.periodic(const Duration(seconds: 3), (_) => _recheck());
+    _timer = Timer.periodic(const Duration(seconds: 3), (_) {
+      _dropStaleLogin();
+      _recheck();
+    });
   }
 
   @override
@@ -73,6 +94,42 @@ class _NemoGateState2 extends State<NemoGate> {
     if (g != _gate) setState(() => _gate = g);
   }
 
+  // TBFDesk 1.4.28: Sciter's account display follows access_token, so once the poll's
+  // self-heal drops the token the user shows as signed out. Here userName must be
+  // cleared too (account bar, Logout, address book). Only on the second consecutive
+  // tick: a sign-in sets userName (getLoginResponseFromAuthBody) just before
+  // nemoSealedLogin stores the token, and that must not be undone.
+  void _dropStaleLogin() {
+    if (!mounted) return;
+    final stale = gFFI.userModel.isLogin &&
+        bind.mainGetLocalOption(key: 'access_token').isEmpty;
+    if (!stale) {
+      _staleLoginSeen = false;
+      return;
+    }
+    if (!_staleLoginSeen) {
+      _staleLoginSeen = true;
+      return;
+    }
+    if (_resettingLogin) return;
+    _staleLoginSeen = false;
+    _resettingLogin = true;
+    gFFI.userModel
+        .reset(resetOther: true)
+        .whenComplete(() => _resettingLogin = false);
+  }
+
+  // TBFDesk 1.4.28: hand the desktop gate state to the tab bar after the frame. Its Obx
+  // is outside this subtree and must not be marked dirty during this build.
+  void _publishGated(bool gated) {
+    if (!widget.requireDeviceKey || _publishedGated == gated) return;
+    _publishedGated = gated;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _publishedGated == null) return;
+      nemoGateActive.value = _publishedGated!;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return Obx(() {
@@ -81,6 +138,7 @@ class _NemoGateState2 extends State<NemoGate> {
       gFFI.userModel.userName.value;
       _gate = _currentGate(requireDeviceKey: widget.requireDeviceKey);
       final gated = _gate != _NemoGateState.none;
+      _publishGated(gated);
       // The real home page stays MOUNTED behind a gate -- not painted, no pointer, no
       // keyboard focus (nothing behind the gate is usable), but its initState runs. On
       // desktop it registers the main window's multi-window handler, which session
@@ -135,7 +193,31 @@ class _NemoGateState2 extends State<NemoGate> {
   }
 }
 
-/// Small grey "Build <id>" at the bottom-left of the main window and every gate.
+/// TBFDesk 1.4.28: "Version <x.y.z>" above "Build <commit> <date> <UI>", so the installed
+/// version can be compared at a glance (the Sciter UI shows the same two lines).
+Widget nemoVersionAndBuild(String buildId, TextStyle style) {
+  return Tooltip(
+    message: translate(
+        'The installed version and the exact running build (git commit and date).'),
+    child: FutureBuilder<String>(
+      future: bind.mainGetVersion(),
+      builder: (context, snap) {
+        final version = snap.data ?? '';
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (version.isNotEmpty)
+              Text('${translate('Version')} $version', style: style),
+            Text('Build $buildId', style: style),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+/// Small grey "Version" + "Build <id>" at the bottom-left of the main window and every gate.
 class NemoBuildIdLabel extends StatelessWidget {
   const NemoBuildIdLabel({Key? key}) : super(key: key);
 
@@ -143,11 +225,8 @@ class NemoBuildIdLabel extends StatelessWidget {
   Widget build(BuildContext context) {
     final id = bind.mainGetBuildId();
     if (id.isEmpty) return const SizedBox.shrink();
-    return Tooltip(
-      message: translate('Build'),
-      child: Text('Build $id',
-          style: const TextStyle(fontSize: 10, color: Colors.grey)),
-    );
+    return nemoVersionAndBuild(
+        id, const TextStyle(fontSize: 10, color: Colors.grey));
   }
 }
 

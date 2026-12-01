@@ -1705,8 +1705,15 @@ class FfiModel with ChangeNotifier {
       }
       await updateCurDisplay(sessionId);
     }
+    // TBFDesk 1.4.28: re-draw the view for the new pick even when the canvas
+    // does not change size (1+2 -> 2+3 of three equal displays): the packed
+    // tiles (nemoSpanTiles) differ, the ViewStyle does not.
+    nemoShownTick.value++;
     notifyListeners();
   }
+
+  // TBFDesk 1.4.28: bumped whenever the picked displays change (see above).
+  final nemoShownTick = 0.obs;
 
   // TBFDesk: exact "span" display mode (R4, Sciter remote.tis enterSpan /
   // layoutViewAll / handleTileMouse). Set by NemoDisplayMode while this window
@@ -1722,12 +1729,82 @@ class FfiModel with ChangeNotifier {
     notifyListeners();
   }
 
-  // TBFDesk: the span tiles -- remote display i fitted (aspect kept,
+  // TBFDesk: the tiles of a multi-display view, each remote display drawn in
+  // its own rectangle (render, remote cursor and pointer mapping all use this):
+  //  - exact "span" (one shown display per local monitor), see below;
+  //  - TBFDesk 1.4.28: otherwise a strict SUBSET of the displays in "all" (and
+  //    in span's proportional fallback), packed side by side like Sciter
+  //    remote.tis shownLayout / layoutViewAll (see _nemoPackedTiles).
+  // Null otherwise: the upstream "all displays" layout (real positions, one
+  // rectangle) is used, as Sciter does when every display is shown.
+  List<NemoSpanTile>? nemoSpanTiles() =>
+      _nemoExactSpanTiles() ?? _nemoPackedTiles();
+
+  // TBFDesk 1.4.28: Sciter remote.tis shownLayout(): with only some displays
+  // picked, they are packed left to right in the remote's order (x, then y),
+  // all at y = 0, instead of at their real positions -- picking 1 and 3 of
+  // three side by side left the unpicked one's slot as an empty hole. The
+  // packed box is fitted into the view (aspect kept, centred, no scrolling:
+  // layoutViewAll fits whatever the view style), in window-local logical
+  // pixels like the span tiles.
+  List<NemoSpanTile>? _nemoPackedTiles() {
+    if (!isDesktop) return null;
+    if (_pi.currentDisplay != kAllDisplayValue) return null;
+    if (_pi.nemoShownDisplays == null) return null;
+    final indices = _pi.getCurDisplayIndices();
+    if (indices.isEmpty || indices.length >= _pi.displays.length) return null;
+    final size = parent.target?.canvasModel.size;
+    if (size == null || size.width <= 0 || size.height <= 0) return null;
+    final order = List<int>.from(indices);
+    order.sort((a, b) {
+      final da = _pi.displays[a];
+      final db = _pi.displays[b];
+      return da.x != db.x ? da.x.compareTo(db.x) : da.y.compareTo(db.y);
+    });
+    // Same remote size as _getDisplaysRect() / the texture layout.
+    final remotes = <int, Rect>{};
+    var boxW = 0.0;
+    var boxH = 0.0;
+    for (final i in order) {
+      final d = _pi.displays[i];
+      final w = isPeerLinux
+          ? (d.width.toDouble() ~/ d.scale).toDouble()
+          : d.width.toDouble();
+      final h = isPeerLinux
+          ? (d.height.toDouble() ~/ d.scale).toDouble()
+          : d.height.toDouble();
+      if (w <= 0 || h <= 0) return null;
+      remotes[i] = Rect.fromLTWH(d.x, d.y, w, h);
+      boxW += w;
+      boxH = max(boxH, h);
+    }
+    final fit = min(size.width / boxW, size.height / boxH);
+    final left0 = CanvasModel.leftToEdge + (size.width - boxW * fit) / 2;
+    final top0 = CanvasModel.topToEdge + (size.height - boxH * fit) / 2;
+    final tiles = <NemoSpanTile>[];
+    var cur = 0.0;
+    for (final i in order) {
+      final r = remotes[i]!;
+      // Each tile ends where the next begins (rounded edges, no seam).
+      final x0 = (left0 + cur * fit).roundToDouble();
+      final x1 = (left0 + (cur + r.width) * fit).roundToDouble();
+      tiles.add(NemoSpanTile(
+        display: i,
+        rect: Rect.fromLTWH(
+            x0, top0.roundToDouble(), x1 - x0, r.height * fit),
+        remote: r,
+      ));
+      cur += r.width;
+    }
+    return tiles;
+  }
+
+  // TBFDesk: the exact span tiles -- remote display i fitted (aspect kept,
   // letterboxed, centred) into the local monitor it was given, in
   // window-local logical pixels. Null when the window does not show exactly
-  // one shown display per monitor: then the upstream "all displays" layout
-  // (proportional, one rectangle) is used, as Sciter does for unequal counts.
-  List<NemoSpanTile>? nemoSpanTiles() {
+  // one shown display per monitor: then the "all displays" layout is used
+  // (packed subset or upstream), as Sciter does for unequal counts.
+  List<NemoSpanTile>? _nemoExactSpanTiles() {
     final span = nemoSpan.value;
     if (span == null || span.monitors.isEmpty) return null;
     if (_pi.currentDisplay != kAllDisplayValue) return null;

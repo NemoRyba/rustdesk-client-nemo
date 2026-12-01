@@ -55,12 +55,24 @@ class _AddressBookState extends State<AddressBook> {
           ]));
         } else if (gFFI.userModel.networkError.isNotEmpty) {
           return netWorkErrorWidget();
+        } else if (kNemoTbfAb &&
+            !gFFI.abModel.currentAbLoading.value &&
+            gFFI.abModel.abPullError.value.isNotEmpty) {
+          return _nemoAbErrorView();
         } else {
+          // TBFDesk 1.4.28: until the server answered with a book, only the progress
+          // bar (Sciter: refreshCurrentUser sets abLoading before /api/currentUser,
+          // ab.tis render shows only the progress): no peers, no empty book with the
+          // "shared no computers" hint, also while /api/currentUser still runs.
+          final nemoWaiting = kNemoTbfAb &&
+              !gFFI.abModel.nemoAnswered.value &&
+              gFFI.abModel.abPullError.value.isEmpty;
           return Column(
             children: [
               // NOT use Offstage to wrap LinearProgressIndicator
-              if (gFFI.abModel.currentAbLoading.value &&
-                  gFFI.abModel.currentAbEmpty)
+              if (nemoWaiting ||
+                  (gFFI.abModel.currentAbLoading.value &&
+                      gFFI.abModel.currentAbEmpty))
                 const LinearProgressIndicator(),
               buildErrorBanner(context,
                   loading: gFFI.abModel.currentAbLoading,
@@ -73,14 +85,47 @@ class _AddressBookState extends State<AddressBook> {
                   retry: null, // remove retry
                   close: () => gFFI.abModel.currentAbPushError.value = ''),
               Expanded(
-                child: Obx(() => stateGlobal.isPortrait.isTrue
-                    ? _buildAddressBookPortrait()
-                    : _buildAddressBookLandscape()),
+                // TBFDesk 1.4.28: only the progress bar while the first load runs
+                // (Sciter ab.tis render), not an empty book with its "shared no
+                // computers" ACL hint.
+                child: nemoWaiting ||
+                        (kNemoTbfAb &&
+                            gFFI.abModel.currentAbLoading.value &&
+                            gFFI.abModel.currentAbEmpty)
+                    ? const SizedBox.shrink()
+                    : Obx(() => stateGlobal.isPortrait.isTrue
+                        ? _buildAddressBookPortrait()
+                        : _buildAddressBookLandscape()),
               ),
             ],
           );
         }
       });
+
+  // TBFDesk 1.4.28: fail closed as in Sciter (ab.tis render: on abError only the
+  // reason and Retry, no peers; Retry -> refreshCurrentUser). No close button: the
+  // book is not usable until a load succeeds.
+  Widget _nemoAbErrorView() {
+    return Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+      ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: SelectableText(gFFI.abModel.abPullError.value,
+            textAlign: TextAlign.center),
+      ),
+      ElevatedButton(
+              onPressed: () {
+                // TBFDesk 1.4.28: Sciter's refreshCurrentUser clears abError and
+                // shows the progress at once, not the old reason for the whole
+                // /api/currentUser request (the pane is hidden with accounts or
+                // the address book disabled, so a pull always follows).
+                gFFI.abModel.clearPullErrors();
+                gFFI.userModel.refreshCurrentUser();
+              },
+              child: Text(translate('Retry')))
+          .marginOnly(top: 16),
+    ])).marginSymmetric(horizontal: 16);
+  }
 
   Widget _buildAddressBookLandscape() {
     // TBFDesk (B2): peers on the left, the tags pane on the RIGHT, as in the Sciter UI.

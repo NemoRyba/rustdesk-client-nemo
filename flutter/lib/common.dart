@@ -2411,9 +2411,16 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         });
         break;
       case UriLinkType.terminal:
-        Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newTerminal(id!,
+        Future.delayed(Duration.zero, () async {
+          // TBFDesk 1.4.28: a window that already shows this peer is only raised;
+          // then nothing consumes IS_TERMINAL_ADMIN (--terminal-admin), as in
+          // connectMainDesktop (G27).
+          final windowsBefore = await _nemoSubWindowIds();
+          final res = await rustDeskWinManager.newTerminal(id!,
               password: password, forceRelay: forceRelay);
+          if (windowsBefore.contains(res.windowId)) {
+            bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: null);
+          }
         });
         break;
     }
@@ -2532,9 +2539,13 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
       connect(Get.context!, id,
           isTerminal: true, forceRelay: forceRelay, password: password);
     } else if (command == 'terminal-admin') {
-      setEnvTerminalAdmin();
+      // TBFDesk 1.4.28: connect() sets IS_TERMINAL_ADMIN only once the policy checks
+      // passed (Sciter hands "admin" to nemo_open_console as an argument).
       connect(Get.context!, id,
-          isTerminal: true, forceRelay: forceRelay, password: password);
+          isTerminal: true,
+          isTerminalAdmin: true,
+          forceRelay: forceRelay,
+          password: password);
     } else {
       // Default to remote desktop for '--connect', '--play', or direct connection
       connect(Get.context!, id, forceRelay: forceRelay, password: password);
@@ -2567,37 +2578,96 @@ connectMainDesktop(String id,
     bool? forceRelay,
     String? password,
     String? connToken,
-    bool? isSharedPassword}) async {
+    bool? isSharedPassword,
+    bool nemoNotifyAlreadyOpen = false}) async {
+  // TBFDesk 1.4.28: Sciter's createNewConnect (index.tis) says "Already connected" when
+  // new_remote answers "already-open" (a session of this type to this peer is open;
+  // never for rdp, which is restarted, or the terminal, a console of its own). The
+  // window manager here only raises that tab/window, so remember which peers each
+  // window showed before: the session was open if the window it answers with already
+  // listed the peer. Only for a connect from the main window, as in Sciter.
+  final nemoListsBefore = nemoNotifyAlreadyOpen && !isRDP && !isTerminal
+      ? await _nemoSessionListsByWindow()
+      : null;
+  // TBFDesk 1.4.28: newTerminal only raises a window that already shows this peer;
+  // then no session is added and nothing consumes IS_TERMINAL_ADMIN (G27).
+  final nemoWindowsBefore =
+      isTerminal ? await _nemoSubWindowIds() : const <int>[];
+  final MultiWindowCallResult res;
   if (isFileTransfer) {
-    await rustDeskWinManager.newFileTransfer(id,
+    res = await rustDeskWinManager.newFileTransfer(id,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
         forceRelay: forceRelay);
   } else if (isViewCamera) {
-    await rustDeskWinManager.newViewCamera(id,
+    res = await rustDeskWinManager.newViewCamera(id,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
         forceRelay: forceRelay);
   } else if (isTcpTunneling || isRDP) {
-    await rustDeskWinManager.newPortForward(id, isRDP,
+    res = await rustDeskWinManager.newPortForward(id, isRDP,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
         forceRelay: forceRelay);
   } else if (isTerminal) {
-    await rustDeskWinManager.newTerminal(id,
+    res = await rustDeskWinManager.newTerminal(id,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
         forceRelay: forceRelay);
   } else {
-    await rustDeskWinManager.newRemoteDesktop(id,
+    res = await rustDeskWinManager.newRemoteDesktop(id,
         password: password,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay);
   }
+  if (isTerminal && nemoWindowsBefore.contains(res.windowId)) {
+    bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: null);
+  }
+  if (nemoListsBefore != null &&
+      (nemoListsBefore[res.windowId]?.split(',').contains(id) ?? false)) {
+    nemoShowAlreadyConnected(id,
+        'this connection is already open in its own window or tab (see the taskbar). Connections to other computers at the same time are not affected.');
+  }
+}
+
+// TBFDesk 1.4.28: the ids of the open sub windows; empty when they cannot be listed.
+Future<List<int>> _nemoSubWindowIds() async {
+  try {
+    return await rustDeskWinManager.getAllSubWindowIds();
+  } catch (e) {
+    debugPrint('nemo: sub windows not listed: $e');
+    return const <int>[];
+  }
+}
+
+// TBFDesk 1.4.28: the peer ids (tab keys, comma-separated) each session window shows,
+// by window id. A window that does not answer kWindowEventGetRemoteList is left out.
+Future<Map<int, String>> _nemoSessionListsByWindow() async {
+  final lists = <int, String>{};
+  for (final windowId in await _nemoSubWindowIds()) {
+    try {
+      final list = await DesktopMultiWindow.invokeMethod(
+              windowId, kWindowEventGetRemoteList, null)
+          .timeout(const Duration(seconds: 1));
+      if (list is String) lists[windowId] = list;
+    } catch (e) {
+      debugPrint('nemo: no session list from window $windowId: $e');
+    }
+  }
+  return lists;
+}
+
+// TBFDesk 1.4.28: Sciter's msgbox("custom-nocancel", "Already connected",
+// formatId(id) + " — " + tip) (index.tis createNewConnect).
+void nemoShowAlreadyConnected(String id, String tip) {
+  msgBoxCommon(gFFI.dialogManager, translate('Already connected'),
+      Text('${formatID(id)} — ${translate(tip)}'), [
+    dialogButton('OK', onPressed: () => gFFI.dialogManager.dismissAll())
+  ]);
 }
 
 /// Connect to a peer with [id].
@@ -2605,10 +2675,13 @@ connectMainDesktop(String id,
 /// If [isViewCamera], starts a session only for view camera.
 /// If [isTcpTunneling], starts a session only for tcp tunneling.
 /// If [isRDP], starts a session only for rdp.
+/// TBFDesk 1.4.28: [isTerminalAdmin] asks for an elevated terminal; it is set for the
+/// session only after the policy checks passed (G27).
 connect(BuildContext context, String id,
     {bool isFileTransfer = false,
     bool isViewCamera = false,
     bool isTerminal = false,
+    bool isTerminalAdmin = false,
     bool isTcpTunneling = false,
     bool isRDP = false,
     bool forceRelay = false,
@@ -2647,6 +2720,31 @@ connect(BuildContext context, String id,
   }
   assert(!(isFileTransfer && isTcpTunneling && isRDP),
       "more than one connect type");
+  // TBFDesk 1.4.28: "Already connected" (Sciter new_remote "already-open") on a phone:
+  // gFFI holds the one open session, so a second page for the same peer and type
+  // (e.g. a link opened during the session) would only break it.
+  if (isMobile &&
+      !stateGlobal.isInMainPage &&
+      !gFFI.closed &&
+      gFFI.id == id &&
+      gFFI.connType ==
+          (isFileTransfer
+              ? ConnType.fileTransfer
+              : isViewCamera
+                  ? ConnType.viewCamera
+                  : isTerminal
+                      ? ConnType.terminal
+                      : (isTcpTunneling || isRDP)
+                          ? ConnType.portForward
+                          : ConnType.defaultConn)) {
+    nemoShowAlreadyConnected(id,
+        'this connection is already open. Connections to other computers at the same time are not affected.');
+    return;
+  }
+  // TBFDesk 1.4.28: only now, after every check that can refuse the connection
+  // (Sciter passes "admin" to nemo_open_console, nothing outlives the call). Set before
+  // the menu used to leave it behind for the next plain terminal (G27).
+  if (isTerminalAdmin) setEnvTerminalAdmin();
 
   if (isDesktop) {
     if (desktopType == DesktopType.main) {
@@ -2660,6 +2758,7 @@ connect(BuildContext context, String id,
         password: password,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
+        nemoNotifyAlreadyOpen: true,
       );
     } else {
       await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
