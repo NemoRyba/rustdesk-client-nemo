@@ -207,6 +207,11 @@ fn check_nemo_outbound_policy(peer: &str) -> ResultType<()> {
     // (session processes, a restart while the server is unreachable).
     #[cfg(feature = "nemo-management-client")]
     crate::nemo_management_client::restore_cached_policy();
+    nemo_outbound_decision(peer)
+}
+
+/// The outbound rule on this process's options as they are now (no cache restore).
+pub(crate) fn nemo_outbound_decision(peer: &str) -> ResultType<()> {
     if Config::get_option(OPTION_NEMO_OUTBOUND_ENABLED) == "N" {
         bail!("Outgoing connections are disabled by TBF policy");
     }

@@ -8,7 +8,7 @@ use hbb_common::{
 };
 use serde_derive::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Mutex, MutexGuard, Once},
     time::{Duration, Instant},
 };
@@ -1657,7 +1657,7 @@ fn nemo_allow_unsigned_policy() -> bool {
 
 fn apply_policy(policy: ManagementPolicy) -> ResultType<()> {
     let previous = previous_policy();
-    clear_policy_maps(&previous);
+    clear_applied_policy(&previous);
     scrub_stored_policy_only_keys();
     // Persist STARTUP-CRITICAL connectivity options durably HERE — after the
     // previous policy's copy has been cleared from the in-memory OVERWRITE map and
@@ -2119,12 +2119,39 @@ fn clear_policy_maps(policy: &ManagementPolicy) {
     }
 }
 
+/// 1.4.28 (Windows lab, rc2): every key THIS process has put into the policy maps, by a
+/// restore of the cached policy or by an applied one. The stored blob is not a reliable
+/// record of that: it can be replaced underneath (on Windows the window's config takes the
+/// service's newer blob), and then a restored override -- e.g. a blocked-era
+/// nemo-outbound-enabled=N -- was never cleared: the window kept refusing every connect
+/// although its poll reported the new policy applied.
+static APPLIED_MAP_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn applied_map_keys() -> MutexGuard<'static, BTreeSet<String>> {
+    APPLIED_MAP_KEYS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Before a new policy goes in: clear every key the previous one (as stored) carried AND
+/// every key this process applied itself, so the new policy removes all it no longer
+/// carries -- in every process role.
+fn clear_applied_policy(previous: &ManagementPolicy) {
+    clear_policy_maps(previous);
+    let keys: Vec<String> = applied_map_keys().iter().cloned().collect();
+    for key in keys {
+        if let Some(scope) = option_scope(&key) {
+            clear_policy_option(scope, &key);
+        }
+    }
+    applied_map_keys().clear();
+}
+
 fn apply_policy_option(
     scope: ManagedOptionScope,
     key: &str,
     value: &str,
     allow_user_override: bool,
 ) {
+    applied_map_keys().insert(key.to_owned());
     if matches!(scope, ManagedOptionScope::BuiltIn) {
         config::BUILTIN_SETTINGS
             .write()
@@ -2152,6 +2179,7 @@ fn apply_policy_option(
 }
 
 fn clear_policy_option(scope: ManagedOptionScope, key: &str) {
+    applied_map_keys().remove(key);
     if matches!(scope, ManagedOptionScope::BuiltIn) {
         config::BUILTIN_SETTINGS.write().unwrap().remove(key);
         return;
@@ -2824,6 +2852,37 @@ mod outage_grace_tests {
         ] {
             assert!(is_policy_only_key(k), "{k}");
         }
+    }
+
+    #[test]
+    fn a_restored_override_is_cleared_by_a_policy_that_no_longer_carries_it() {
+        use super::{
+            apply_policy_option, clear_applied_policy, option_scope, ManagementPolicy,
+            OPTION_NEMO_OUTBOUND_ENABLED, OPTION_NEMO_OUTBOUND_TARGETS,
+        };
+        use hbb_common::config::{self, Config};
+        let scope = option_scope(OPTION_NEMO_OUTBOUND_ENABLED).expect("a management setting");
+        // restore_cached_policy() puts a cached blob's options into the maps like this (a
+        // blocked-era policy: outbound off, one target).
+        apply_policy_option(scope, OPTION_NEMO_OUTBOUND_ENABLED, "N", false);
+        apply_policy_option(scope, OPTION_NEMO_OUTBOUND_TARGETS, "123456789", false);
+        assert_eq!(Config::get_option(OPTION_NEMO_OUTBOUND_ENABLED), "N");
+        assert!(crate::client::nemo_outbound_decision("987654321").is_err());
+        // The stored blob was replaced underneath (Windows: the window's config took the
+        // service's newer blob, which no longer carries the keys). A new policy without
+        // them is applied: apply_policy starts with clear_applied_policy(previous blob).
+        clear_applied_policy(&ManagementPolicy::default());
+        for key in [OPTION_NEMO_OUTBOUND_ENABLED, OPTION_NEMO_OUTBOUND_TARGETS] {
+            assert!(config::OVERWRITE_SETTINGS.read().unwrap().get(key).is_none(), "{key}");
+            assert!(config::DEFAULT_SETTINGS.read().unwrap().get(key).is_none(), "{key}");
+        }
+        assert_ne!(Config::get_option(OPTION_NEMO_OUTBOUND_ENABLED), "N");
+        assert!(crate::client::nemo_outbound_decision("987654321").is_ok());
+        // An override applied with user override allowed (DEFAULT map) is cleared too.
+        apply_policy_option(scope, OPTION_NEMO_OUTBOUND_ENABLED, "N", true);
+        clear_applied_policy(&ManagementPolicy::default());
+        assert!(config::DEFAULT_SETTINGS.read().unwrap().get(OPTION_NEMO_OUTBOUND_ENABLED).is_none());
+        assert!(crate::client::nemo_outbound_decision("987654321").is_ok());
     }
 
     #[test]
