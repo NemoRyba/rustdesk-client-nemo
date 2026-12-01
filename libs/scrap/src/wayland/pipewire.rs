@@ -1191,18 +1191,47 @@ pub fn fill_displays(
     };
 
     let all_displays = get_displays();
-    // GNOME (50, lab 2026-11-18): a session restored from a remembered selection ("Remember
-    // this selection") reports EVERY stream at position (0, 0). Positions that collide are
-    // no positions: locate the streams as on KDE (size match, then the pointer probe) --
-    // otherwise sort_streams kept one of them and the second monitor vanished.
+    // Colliding stream positions. TBFDesk 1.4.28, root cause found in the lab 2026-12-01:
+    // GNOME stores a remembered selection ("Remember this selection") by monitor IDENTITY
+    // (vendor:product:serial, e.g. 'RHT:QEMU Monitor:0x00000000'), not by connector. With
+    // two IDENTICAL monitors every remembered entry resolves to the first of them, so the
+    // restored session has N streams of the SAME monitor, all at its (true) position. They
+    // are copies: show that monitor once instead of presenting a copy as "display 2"
+    // (1.4.25 located the copies by size and the controller saw monitor 1 twice). Choosing
+    // the screens again in GNOME's dialog (fresh selection) shares every monitor correctly.
+    // Positions that collide for any other reason are no positions: locate the streams as
+    // on KDE (size match, then the pointer probe).
     if all_displays.displays.len() > 1 {
         let positions: Vec<(i32, i32)> = rdp_info.streams.iter().map(|s| s.position).collect();
         if positions_collide(&positions) {
-            warn!(
-                "Wayland streams report colliding positions {:?}; locating them by size",
-                positions
-            );
-            HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
+            let identities = gnome_monitor_identities().unwrap_or_default();
+            let drop = copies_of_identical_monitors(&positions, &all_displays, &identities);
+            if !drop.is_empty() {
+                warn!(
+                    "Wayland: {} restored stream(s) at {:?} are copies of the same monitor -- GNOME \
+                     remembers identical monitors ({:?}) as one; sharing it once. Clear the \
+                     remembered screen selection and choose the screens again to share every monitor.",
+                    drop.len(),
+                    positions,
+                    identities
+                );
+                for i in drop.into_iter().rev() {
+                    if i < rdp_info.streams.len() {
+                        rdp_info.streams.remove(i);
+                    }
+                    if i < shared_displays.len() {
+                        shared_displays.remove(i);
+                    }
+                }
+            }
+            let positions: Vec<(i32, i32)> = rdp_info.streams.iter().map(|s| s.position).collect();
+            if positions_collide(&positions) {
+                warn!(
+                    "Wayland streams report colliding positions {:?}; locating them by size",
+                    positions
+                );
+                HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
+            }
         }
     }
     if !HAS_POSITION_ATTR.load(Ordering::SeqCst) {
@@ -1675,9 +1704,125 @@ fn positions_collide(positions: &[(i32, i32)]) -> bool {
     positions.iter().any(|p| !seen.insert(*p))
 }
 
+/// GNOME: (connector, "vendor:product:serial") of every physical monitor, from Mutter's
+/// DisplayConfig.GetCurrentState -- the identity GNOME keys a remembered selection by.
+/// None when Mutter does not answer (not GNOME).
+fn gnome_monitor_identities() -> Option<Vec<(String, String)>> {
+    use dbus::blocking::BlockingSender;
+    let conn = SyncConnection::new_session().ok()?;
+    let msg = Message::new_method_call(
+        "org.gnome.Mutter.DisplayConfig",
+        "/org/gnome/Mutter/DisplayConfig",
+        "org.gnome.Mutter.DisplayConfig",
+        "GetCurrentState",
+    )
+    .ok()?;
+    let reply = conn
+        .send_with_reply_and_block(msg, Duration::from_secs(2))
+        .ok()?;
+    let mut args = reply.iter_init();
+    args.next(); // serial
+    let monitors = args.get_refarg()?; // a((ssss)a(siiddada{sv})a{sv})
+    let mut out = Vec::new();
+    for monitor in monitors.as_iter()? {
+        let id = monitor.as_iter()?.next()?; // (connector, vendor, product, serial)
+        let parts: Vec<String> = id
+            .as_iter()?
+            .map(|p| p.as_str().unwrap_or_default().to_owned())
+            .collect();
+        if parts.len() == 4 {
+            out.push((parts[0].clone(), format!("{}:{}:{}", parts[1], parts[2], parts[3])));
+        }
+    }
+    Some(out)
+}
+
+/// Indices of streams to drop because they are copies of one monitor: a group of streams at
+/// the same position where the display at that position has an identity (vendor:product:
+/// serial) that another connected monitor shares -- GNOME cannot tell those apart when it
+/// restores a remembered selection, so it hands out the first of them for every entry. The
+/// first stream of each such group is kept. Pure.
+fn copies_of_identical_monitors(
+    positions: &[(i32, i32)],
+    displays: &Displays,
+    identities: &[(String, String)],
+) -> Vec<usize> {
+    let identity_of = |connector: &str| {
+        identities
+            .iter()
+            .find(|(c, _)| c == connector)
+            .map(|(_, id)| id.clone())
+    };
+    let mut drop = Vec::new();
+    for (i, p) in positions.iter().enumerate() {
+        let Some(first) = positions.iter().position(|q| q == p) else {
+            continue;
+        };
+        if first == i {
+            continue; // the first stream at this position stays
+        }
+        let Some(display) = displays.displays.iter().find(|d| (d.x, d.y) == *p) else {
+            continue;
+        };
+        let Some(id) = identity_of(&display.name) else {
+            continue;
+        };
+        if identities.iter().filter(|(_, other)| *other == id).count() > 1 {
+            drop.push(i);
+        }
+    }
+    drop
+}
+
 #[cfg(test)]
 mod nemo_position_tests {
-    use super::positions_collide;
+    use super::{copies_of_identical_monitors, positions_collide};
+    use super::Displays;
+    use hbb_common::platform::linux::WaylandDisplayInfo;
+
+    fn display(name: &str, x: i32) -> WaylandDisplayInfo {
+        WaylandDisplayInfo {
+            name: name.to_owned(),
+            x,
+            y: 0,
+            width: 1280,
+            height: 800,
+            refresh_rate: 60,
+            logical_size: Some((1280, 800)),
+        }
+    }
+
+    fn two_monitors(second_x: i32) -> Displays {
+        Displays {
+            primary: 0,
+            displays: vec![display("Virtual-1", 0), display("Virtual-2", second_x)],
+        }
+    }
+
+    fn ids(a: &str, b: &str) -> Vec<(String, String)> {
+        vec![("Virtual-1".into(), a.into()), ("Virtual-2".into(), b.into())]
+    }
+
+    #[test]
+    fn restored_copies_of_identical_monitors_are_dropped() {
+        // lab 2026-12-01: two 'RHT:QEMU Monitor:0x00000000', both streams at (0, 0)
+        let same = ids("RHT:QEMU Monitor:0x00000000", "RHT:QEMU Monitor:0x00000000");
+        assert_eq!(copies_of_identical_monitors(&[(0, 0), (0, 0)], &two_monitors(1280), &same), vec![1]);
+        // monitors swapped in the display settings: GNOME hands out the one at (1280, 0)
+        let swapped = Displays { primary: 0, displays: vec![display("Virtual-1", 1280), display("Virtual-2", 0)] };
+        assert_eq!(copies_of_identical_monitors(&[(1280, 0), (1280, 0)], &swapped, &same), vec![1]);
+    }
+
+    #[test]
+    fn distinct_or_unknown_monitors_keep_every_stream() {
+        let distinct = ids("DEL:U2419H:0x1", "DEL:U2419H:0x2");
+        assert!(copies_of_identical_monitors(&[(0, 0), (0, 0)], &two_monitors(1280), &distinct).is_empty());
+        assert!(copies_of_identical_monitors(&[(0, 0), (0, 0)], &two_monitors(1280), &[]).is_empty());
+        let same = ids("A:B:0", "A:B:0");
+        // no collision, or no display at the colliding position: nothing to drop
+        assert!(copies_of_identical_monitors(&[(0, 0), (1280, 0)], &two_monitors(1280), &same).is_empty());
+        assert!(copies_of_identical_monitors(&[(7, 7), (7, 7)], &two_monitors(1280), &same).is_empty());
+    }
 
     #[test]
     fn restored_gnome_sessions_with_all_streams_at_the_origin_collide() {
