@@ -6,6 +6,8 @@ if [ "$1" = configure ]; then
 
 	INITSYS=$(ls -al /proc/1/exe | awk -F' ' '{print $NF}' | awk -F'/' '{print $NF}')
 	ln -f -s /usr/share/rustdesk/rustdesk /usr/bin/rustdesk
+	# TBFDesk 1.4.28: the documented command name works too (tbfdesk --import-setup ...)
+	ln -f -s /usr/share/rustdesk/rustdesk /usr/bin/tbfdesk
 
 	if [ "systemd" == "$INITSYS" ]; then
 
