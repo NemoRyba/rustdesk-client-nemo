@@ -10,8 +10,9 @@ ExecStart=/usr/bin/rustdesk --service
 # connection manager (--cm / --cm-no-ui). 1.4.28: anchored to those arguments -- the
 # old pattern "rustdesk --" also killed every other rustdesk process (an admin's
 # `rustdesk --import-setup`, `--option`, wrappers). `$$` is systemd's literal `$`;
-# the deb postinst rewrites `pkill` to its absolute path.
-ExecStop=pkill -f "rustdesk --(server|tray|cm-no-ui|cm)( |$$)"
+# the deb postinst rewrites `pkill` to its absolute path. The leading `-`: pkill exits 1
+# when none of them runs, which must not leave the unit "failed" on `systemctl stop`.
+ExecStop=-pkill -f "rustdesk --(server|tray|cm-no-ui|cm)( |$$)"
 PIDFile=/run/rustdesk.pid
 KillMode=mixed
 TimeoutStopSec=30

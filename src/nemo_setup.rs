@@ -312,6 +312,11 @@ pub fn apply_setup(bundle: &SetupBundle) -> SetupOutcome {
             out.refused.push(refusal_reason("nemo-device-key", &key));
         }
     }
+    // 1.4.28: a clean import ends a "removed" state (the card asks for exactly this).
+    #[cfg(feature = "nemo-management-client")]
+    if out.refused.is_empty() {
+        crate::nemo_management_client::clear_removed_marker();
+    }
     log::info!(
         "TBFDesk setup string applied{}{}{}: {}{}",
         if bundle.label.is_empty() { String::new() } else { format!(" for '{}'", bundle.label) },

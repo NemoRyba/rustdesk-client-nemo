@@ -510,13 +510,25 @@ fn contact_file() -> std::path::PathBuf {
     Config::path(format!("nemo-server-contact-{}", contact_role()))
 }
 
-/// Write a small file next to the config, atomically (tmp + rename).
+/// Write a small file next to the config, atomically (tmp + fsync + rename), readable by
+/// this user only (0600 on Unix; the config dir's ACL on Windows).
 fn write_small_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, path)
 }
 
@@ -651,20 +663,37 @@ fn bounded_push(list: &mut Vec<serde_json::Value>, v: serde_json::Value) {
     }
 }
 
-/// connection.rs: a login admitted under the outage grace (the audit entry as it would
-/// have been posted). Reported after the next accepted poll.
+/// connection.rs: the live audit post of a login admitted under the outage grace FAILED
+/// (the normal case: the api host just gave no answer). Kept, without the post's own
+/// signature fields, and reported after the next accepted poll. Only the ticket-checking
+/// process admits sessions, so only it writes this file. The lock is held for the
+/// read-modify-write only (never across a network call).
 pub(crate) fn queue_grace_audit(v: serde_json::Value) {
+    let mut v = v;
+    if let Some(map) = v.as_object_mut() {
+        map.remove("device_key_pub");
+        map.remove("device_key_sig");
+    }
+    v["graced_at"] = serde_json::json!(epoch_now());
     let _g = GRACE_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = read_grace_audits();
-    let mut v = v;
-    v["graced_at"] = serde_json::json!(epoch_now());
     bounded_push(&mut list, v);
     write_grace_audits(&list);
 }
 
-/// Post the queued graced logins (device-signed, like every session audit) on a thread.
+/// Drop the entries in `delivered` from the queue as it is NOW (entries queued meanwhile
+/// stay).
+fn remove_delivered(current: Vec<serde_json::Value>, delivered: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    current.into_iter().filter(|e| !delivered.contains(e)).collect()
+}
+
+/// Post the queued graced logins on a thread, each signed on its own (the device proof
+/// covers the second it was made, so the posts are spaced >= 1 s apart: one proof reused
+/// for a batch reads as a replay to the server). Only the ticket-checking process (the
+/// --server; the app on Android) delivers -- on Linux the window shares the config dir.
 fn deliver_grace_audits() {
-    if read_grace_audits().is_empty()
+    if contact_role() != "server"
+        || read_grace_audits().is_empty()
         || GRACE_AUDIT_DELIVERING.swap(true, std::sync::atomic::Ordering::SeqCst)
     {
         return;
@@ -675,11 +704,21 @@ fn deliver_grace_audits() {
             Config::get_option("custom-rendezvous-server"),
             "conn".to_owned(),
         );
-        let (pk, sig) = nemo_device_sign("nemo-audit", &Config::get_id());
-        if !url.is_empty() && !pk.is_empty() {
+        let pending = {
             let _g = GRACE_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut left = Vec::new();
-            for mut v in read_grace_audits() {
+            read_grace_audits()
+        };
+        let mut delivered = Vec::new();
+        if !url.is_empty() {
+            for (i, entry) in pending.iter().enumerate() {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(1_100));
+                }
+                let (pk, sig) = nemo_device_sign("nemo-audit", &Config::get_id());
+                if pk.is_empty() {
+                    break;
+                }
+                let mut v = entry.clone();
                 v["device_key_pub"] = serde_json::json!(pk);
                 v["device_key_sig"] = serde_json::json!(sig);
                 v["delivered_late"] = serde_json::json!(true);
@@ -688,14 +727,20 @@ fn deliver_grace_audits() {
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                     .map(|r| r.get("error").is_none())
                     .unwrap_or(false);
-                if !ok {
-                    left.push(v);
+                if ok {
+                    delivered.push(entry.clone());
                 }
             }
-            if left.is_empty() {
-                log::info!("Nemo management: reported the logins admitted under the outage grace");
-            }
+        }
+        if !delivered.is_empty() {
+            let _g = GRACE_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let left = remove_delivered(read_grace_audits(), &delivered);
             write_grace_audits(&left);
+            log::info!(
+                "Nemo management: reported {} login(s) admitted under the outage grace ({} left)",
+                delivered.len(),
+                left.len()
+            );
         }
         GRACE_AUDIT_DELIVERING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
@@ -1050,6 +1095,10 @@ pub(crate) fn restore_cached_policy() {
     ONCE.call_once(|| {
         scrub_stored_policy_only_keys();
         scrub_cached_policy_secrets();
+        // 1.4.28: a machine the server removed shows the provisioning card right away.
+        if removed_marker_present() {
+            crate::common::nemo_set_claim_status(crate::common::NEMO_CLAIM_REMOVED);
+        }
         // Enablers that are past their life are not restored at all.
         expire_cached_enablers();
         let p = previous_policy();
@@ -1334,6 +1383,7 @@ fn sync_policy() -> ResultType<()> {
             policy_issued_ts_high_water(),
             epoch_now(),
             contact_tolerance(),
+            policy_freshness_window().0,
         ) {
             Ok(issued_ts) => {
                 apply_removed_notice(issued_ts);
@@ -1483,6 +1533,8 @@ fn sync_policy() -> ResultType<()> {
     let persisted = persisted_policy_issued_ts();
     let persist = issued_ts_tracker().accept(payload.issued_ts, content, persisted);
     note_server_contact(payload.issued_ts, now);
+    // 1.4.28: a verified, accepted policy ends a removed state (re-provisioned).
+    clear_removed_marker();
     deliver_grace_audits();
     if let Some(ts) = persist {
         Config::set_option(OPTION_NEMO_POLICY_ISSUED_TS.to_owned(), ts.to_string());
@@ -1954,6 +2006,9 @@ const ENABLER_POLICY_KEYS: &[&str] = &[
     crate::nemo_direct::OPTION_KNOCK_HMAC_KEY,
     "nemo-peer-keys",
     crate::nemo_control::OPTION_CONTROL_TICKET,
+    // The dashboard's default connect password: what this machine, as a controller, tries
+    // on every target (BuiltIn scope; client.rs). An enabler like the rest.
+    keys::OPTION_DEFAULT_CONNECT_PASSWORD,
 ];
 
 /// Pure: are cached enablers past their life? `last` = server time of the last contact
@@ -1962,39 +2017,81 @@ fn enablers_due(last: u64, server_now: u64) -> bool {
     last == 0 || server_now > last.saturating_add(CONTACT_TTL_SECS)
 }
 
-fn any_enabler_present() -> bool {
-    ENABLER_POLICY_KEYS
-        .iter()
-        .any(|k| !Config::get_option(k).trim().is_empty())
-        || !LocalConfig::get_option(crate::nemo_control::LOCAL_USER_TICKET)
-            .trim()
-            .is_empty()
-        || previous_policy()
-            .options
-            .keys()
-            .any(|k| ENABLER_POLICY_KEYS.contains(&k.as_str()))
+/// Is `key` held in a policy map of this process (where restore / apply put it)?
+fn policy_map_holds(key: &str) -> bool {
+    match option_scope(key) {
+        Some(ManagedOptionScope::BuiltIn) => config::BUILTIN_SETTINGS
+            .read()
+            .map(|m| m.contains_key(key))
+            .unwrap_or(false),
+        Some(scope) => {
+            let (default_map, overwrite_map) = policy_maps(scope);
+            default_map.read().map(|m| m.contains_key(key)).unwrap_or(false)
+                || overwrite_map.read().map(|m| m.contains_key(key)).unwrap_or(false)
+        }
+        None => false,
+    }
 }
 
-/// Drop every cached enabler: the live policy maps, the persisted peer-key copy, the
-/// signed-in user's ticket and the cached policy blob (so a restart does not restore them).
+/// The persisted nemo-peer-keys copy is the policy's only when it equals what the cached
+/// policy delivered. A value an operator pinned by hand (--option nemo-peer-keys ... --force,
+/// an unmanaged controller -- LAB.md recipe A) is a trust root and is never touched.
+fn stored_peer_keys_from_policy(cached: &ManagementPolicy) -> bool {
+    let stored = hbb_common::config::Config2::get()
+        .options
+        .get("nemo-peer-keys")
+        .cloned()
+        .unwrap_or_default();
+    peer_keys_are_the_policys(&stored, cached.options.get("nemo-peer-keys").map(String::as_str))
+}
+
+/// Pure: is the stored peer-key map the one the cached policy delivered?
+fn peer_keys_are_the_policys(stored: &str, cached: Option<&str>) -> bool {
+    !stored.trim().is_empty() && cached == Some(stored)
+}
+
+/// May this process clear the signed-in user's ticket? It lives in LocalConfig, which on
+/// Linux the window and the --server share and each rewrite wholesale (review F1): only
+/// the window (or the one Android process); the --server never presents it anyway.
+fn user_ticket_clearable() -> bool {
+    (!crate::common::is_server() || cfg!(target_os = "android"))
+        && !LocalConfig::get_option(crate::nemo_control::LOCAL_USER_TICKET)
+            .trim()
+            .is_empty()
+}
+
+/// Is any POLICY-DERIVED enabler left -- exactly what drop_cached_enablers can remove?
+/// Values set locally by hand do not count (an unmanaged machine has nothing to expire).
+fn policy_enabler_present() -> bool {
+    let cached = previous_policy();
+    cached
+        .options
+        .keys()
+        .any(|k| ENABLER_POLICY_KEYS.contains(&k.as_str()))
+        || ENABLER_POLICY_KEYS.iter().any(|k| policy_map_holds(k))
+        || stored_peer_keys_from_policy(&cached)
+        || user_ticket_clearable()
+}
+
+/// Drop every policy-derived enabler: the live policy maps, the persisted peer-key copy
+/// (only when it is the policy's), the signed-in user's ticket and the cached policy blob
+/// (so a restart does not restore them). Silent when there is nothing to drop.
 fn drop_cached_enablers(why: &str) {
+    if !policy_enabler_present() {
+        return;
+    }
+    let mut cached = previous_policy();
+    if stored_peer_keys_from_policy(&cached) {
+        Config::set_option("nemo-peer-keys".to_owned(), String::new());
+    }
     for key in ENABLER_POLICY_KEYS {
         if let Some(scope) = option_scope(key) {
             clear_policy_option(scope, key);
         }
     }
-    if !Config::get_option("nemo-peer-keys").is_empty() {
-        Config::set_option("nemo-peer-keys".to_owned(), String::new());
-    }
-    // The signed-in user's ticket lives in LocalConfig, which on Linux the window and the
-    // --server share and each rewrite wholesale (review F1): only the window (or the one
-    // Android process) clears it; the --server never presents it anyway.
-    if (!crate::common::is_server() || cfg!(target_os = "android"))
-        && !LocalConfig::get_option(crate::nemo_control::LOCAL_USER_TICKET).trim().is_empty()
-    {
+    if user_ticket_clearable() {
         crate::nemo_control::remember_user_ticket("");
     }
-    let mut cached = previous_policy();
     let before = cached.options.len();
     cached
         .options
@@ -2005,22 +2102,52 @@ fn drop_cached_enablers(why: &str) {
         }
     }
     log::warn!(
-        "Nemo management: dropped the cached direct endpoints, knock keys, peer keys and control tickets ({}); restrictions stay",
+        "Nemo management: dropped the cached direct endpoints, knock keys, peer keys, default connect password and control tickets ({}); restrictions stay",
         why
     );
     crate::ui_interface::refresh_options();
 }
 
-/// Expire cached enablers when no policy arrived for CONTACT_TTL_SECS (server time).
+/// Expire policy-derived enablers when no policy arrived for CONTACT_TTL_SECS (server time).
 fn expire_cached_enablers() {
+    if !policy_enabler_present() {
+        return;
+    }
     let now = epoch_now();
+    // Review 6: no usable stamp (first start after the upgrade; or one rejected because this
+    // clock is far behind) and no poll attempt yet in this process: the high-water alone is
+    // too old a witness (written only when the content changes) -- wait for one attempt.
+    if last_server_contact(now).0 == 0 && !server_contact().attempted {
+        return;
+    }
     let (last, server_now) = contact_times(now);
-    if enablers_due(last, server_now) && any_enabler_present() {
+    if enablers_due(last, server_now) {
         drop_cached_enablers(if last == 0 {
             "no server contact known"
         } else {
             "no policy from the server for 7 days"
         });
+    }
+}
+
+/// "Removed" survives a restart (review 8): a marker next to the config, cleared by an
+/// accepted policy or a successful import (clear_removed_marker).
+fn removed_marker_file() -> std::path::PathBuf {
+    Config::path("nemo-removed")
+}
+
+fn removed_marker_present() -> bool {
+    removed_marker_file().exists()
+}
+
+/// Called on an accepted policy and after a successful setup import.
+pub(crate) fn clear_removed_marker() {
+    if removed_marker_present() {
+        std::fs::remove_file(removed_marker_file()).ok();
+        log::info!("Nemo management: this machine is provisioned again (removed marker cleared)");
+    }
+    if crate::common::nemo_claim_status() == crate::common::NEMO_CLAIM_REMOVED {
+        crate::common::nemo_set_claim_status(crate::common::NEMO_CLAIM_NONE);
     }
 }
 
@@ -2062,6 +2189,7 @@ fn verify_removed_notice(
     high_water: u64,
     now: u64,
     tolerance: u64,
+    max_age: u64,
 ) -> Result<u64, String> {
     let body: RemovedBody = serde_json::from_str(body).map_err(|_| "not a removed notice".to_owned())?;
     if body.error != "removed" {
@@ -2088,14 +2216,27 @@ fn verify_removed_notice(
     if p.issued_ts > now.saturating_add(tolerance) {
         return Err("dated in the future".to_owned());
     }
+    // Same age limit as a policy (policy_freshness_window): a captured notice ages out.
+    if now > p.issued_ts.saturating_add(max_age) {
+        return Err("too old".to_owned());
+    }
     Ok(p.issued_ts)
 }
 
-/// A verified removal: no enabler survives, restrictions stay, the window shows why.
+/// A verified removal: no enabler survives, restrictions stay, the window shows why. Acts
+/// and logs on the transition only (the server repeats the notice on every poll).
 fn apply_removed_notice(issued_ts: u64) {
+    let already = removed_marker_present()
+        && crate::common::nemo_claim_status() == crate::common::NEMO_CLAIM_REMOVED;
     drop_cached_enablers("this machine was removed by the administrator");
     crate::common::nemo_set_claim_status(crate::common::NEMO_CLAIM_REMOVED);
     set_policy_problem("removed");
+    if already {
+        return;
+    }
+    if let Err(err) = write_small_file(&removed_marker_file(), &issued_ts.to_string()) {
+        log::warn!("Nemo management: could not store the removed state: {}", err);
+    }
     log::warn!(
         "Nemo management: the server sent a signed notice (issued {}) that this machine was REMOVED; a new setup string is needed to use it again",
         issued_ts
@@ -2886,6 +3027,28 @@ mod outage_grace_tests {
     }
 
     #[test]
+    fn a_hand_pinned_peer_key_map_is_not_the_policys() {
+        use super::peer_keys_are_the_policys;
+        // LAB.md recipe A: an unmanaged controller with nemo-peer-keys set by hand.
+        assert!(!peer_keys_are_the_policys("123=AAAA", None));
+        // A managed machine whose operator pinned a different map by hand (--force).
+        assert!(!peer_keys_are_the_policys("123=AAAA", Some("123=BBBB")));
+        // The copy the policy delivered.
+        assert!(peer_keys_are_the_policys("123=AAAA", Some("123=AAAA")));
+        assert!(!peer_keys_are_the_policys("", Some("")));
+    }
+
+    #[test]
+    fn only_delivered_graced_logins_leave_the_queue() {
+        use super::remove_delivered;
+        let a = serde_json::json!({"conn_id": 1});
+        let b = serde_json::json!({"conn_id": 2});
+        let c = serde_json::json!({"conn_id": 3}); // queued while the posts ran
+        let left = remove_delivered(vec![a.clone(), b.clone(), c.clone()], &[a.clone()]);
+        assert_eq!(left, vec![b, c]);
+    }
+
+    #[test]
     fn the_graced_login_list_is_bounded() {
         let mut list = Vec::new();
         for i in 0..(GRACE_AUDIT_MAX + 7) {
@@ -2914,33 +3077,37 @@ mod outage_grace_tests {
         hbb_common::sodiumoxide::init().ok();
         let (pk, sk) = sign::gen_keypair();
         let pinned = crate::common::encode64(pk.as_ref());
-        let ok = |body: &str| verify_removed_notice(body, &pinned, "352069946", 5_000, 10_000, 300);
+        let ok = |body: &str| verify_removed_notice(body, &pinned, "352069946", 5_000, 10_000, 300, 600);
         // Valid.
-        assert_eq!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 9_000)), Ok(9_000));
+        assert_eq!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 9_500)), Ok(9_500));
         // Another machine; another kind; not newer than the accepted-policy high-water (a
         // re-provisioned machine ignores an old notice); from the future.
-        assert!(ok(&notice(&sk, &pinned, "nemo-removed", "111111111", 9_000)).is_err());
-        assert!(ok(&notice(&sk, &pinned, "nemo-other", "352069946", 9_000)).is_err());
+        assert!(ok(&notice(&sk, &pinned, "nemo-removed", "111111111", 9_500)).is_err());
+        assert!(ok(&notice(&sk, &pinned, "nemo-other", "352069946", 9_500)).is_err());
         assert!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 5_000)).is_err());
         assert!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 10_301)).is_err());
         // Signed by another key (also when it names itself as the server key).
         let (rpk, rsk) = sign::gen_keypair();
         let rogue = crate::common::encode64(rpk.as_ref());
-        assert!(ok(&notice(&rsk, &pinned, "nemo-removed", "352069946", 9_000)).is_err());
-        assert!(ok(&notice(&rsk, &rogue, "nemo-removed", "352069946", 9_000)).is_err());
+        assert!(ok(&notice(&rsk, &pinned, "nemo-removed", "352069946", 9_500)).is_err());
+        assert!(ok(&notice(&rsk, &rogue, "nemo-removed", "352069946", 9_500)).is_err());
         // Unsigned or other bodies: nothing.
         assert!(ok(r#"{"error":"removed"}"#).is_err());
         assert!(ok(r#"{"error":"peer not found"}"#).is_err());
         assert!(ok("not json").is_err());
         // No pinned key on this machine: nothing can be verified.
         assert!(verify_removed_notice(
-            &notice(&sk, &pinned, "nemo-removed", "352069946", 9_000),
+            &notice(&sk, &pinned, "nemo-removed", "352069946", 9_500),
             "",
             "352069946",
             5_000,
             10_000,
-            300
+            300,
+            600
         )
         .is_err());
+        // Older than the policy age window: a captured notice ages out.
+        assert!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 9_399)).is_err());
+        assert_eq!(ok(&notice(&sk, &pinned, "nemo-removed", "352069946", 9_400)), Ok(9_400));
     }
 }

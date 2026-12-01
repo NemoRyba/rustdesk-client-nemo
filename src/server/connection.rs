@@ -89,6 +89,9 @@ lazy_static::lazy_static! {
 
 #[cfg(target_os = "windows")]
 const TERMINAL_OS_LOGIN_FAILED_MSG: &str = "Incorrect username or password.";
+/// 1.4.28: internal marker on a session-audit entry of a login admitted under the outage
+/// grace -- removed before the post; queue the entry for a later report if the post fails.
+const NEMO_QUEUE_ON_FAILURE: &str = "__nemo_queue_on_failure";
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -1561,25 +1564,51 @@ impl Connection {
     // = no upload (an unattributable trail is worse than none). post_request()
     // is Ok for every status < 500, so refusals are surfaced from the reply here.
     async fn post_audit_async(url: String, mut v: Value) -> ResultType<String> {
+        // 1.4.28: a login admitted under the outage grace is kept for a later report when
+        // this post does not get through (never queued AND posted: one record).
+        let queue_on_failure = v
+            .as_object_mut()
+            .and_then(|m| m.remove(NEMO_QUEUE_ON_FAILURE))
+            .is_some();
         let (pk, sig) = crate::common::nemo_device_sign("nemo-audit", &Config::get_id());
         if pk.is_empty() {
             log::debug!("audit upload skipped: no device key on this machine");
             return Ok(String::new());
         }
+        let unsigned = v.clone();
         v["device_key_pub"] = json!(pk);
         v["device_key_sig"] = json!(sig);
-        let text = crate::post_request(url.clone(), v.to_string(), "").await?;
+        let text = match crate::post_request(url.clone(), v.to_string(), "").await {
+            Ok(text) => text,
+            Err(err) => {
+                if queue_on_failure {
+                    #[cfg(feature = "nemo-management-client")]
+                    crate::nemo_management_client::queue_grace_audit(unsigned);
+                }
+                return Err(err);
+            }
+        };
         match serde_json::from_str::<Value>(&text) {
             Ok(r) => {
                 if let Some(err) = r.get("error").and_then(|e| e.as_str()) {
                     log::warn!("audit upload to {} refused: {}", url, err);
+                    if queue_on_failure {
+                        #[cfg(feature = "nemo-management-client")]
+                        crate::nemo_management_client::queue_grace_audit(unsigned);
+                    }
                 }
             }
-            Err(_) => log::warn!(
-                "audit upload to {}: non-JSON reply: {:.200}",
-                url,
-                text
-            ),
+            Err(_) => {
+                log::warn!(
+                    "audit upload to {}: non-JSON reply: {:.200}",
+                    url,
+                    text
+                );
+                if queue_on_failure {
+                    #[cfg(feature = "nemo-management-client")]
+                    crate::nemo_management_client::queue_grace_audit(unsigned);
+                }
+            }
         }
         Ok(text)
     }
@@ -2630,10 +2659,10 @@ impl Connection {
                 if grant.grace {
                     audit["outage_grace"] = json!(true);
                     audit["note"] = json!("expired ticket honoured: this computer could not reach the management server");
-                    // The audit post below cannot reach the server either (that is the
-                    // grace): keep it and report it after the next accepted poll.
-                    #[cfg(feature = "nemo-management-client")]
-                    crate::nemo_management_client::queue_grace_audit(self.conn_audit_value(audit.clone()));
+                    // The live post usually cannot reach the server either (that is the
+                    // grace): if it fails, post_audit_async keeps the entry and it is
+                    // reported after the next accepted poll -- one record either way.
+                    audit[NEMO_QUEUE_ON_FAILURE] = json!(true);
                 }
                 self.post_conn_audit(audit);
                 true
