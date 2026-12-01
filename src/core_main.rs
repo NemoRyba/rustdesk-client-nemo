@@ -1400,10 +1400,12 @@ fn nemo_provision_service(texts: &[String], wait: std::time::Duration) -> i32 {
 /// 1.4.28: the LAST step of a successful root `--import-setup` on an installed Linux client:
 /// root's config holds the new settings now, and the service copies it to the logged-in
 /// user's config as it starts, so restart it. Deferred (`--no-block`) and only after every
-/// line of output is flushed: the unit's ExecStop runs `pkill -f "rustdesk --"`, which also
-/// matches this `rustdesk --import-setup` -- so SIGTERM is ignored for the few microseconds
-/// left and the process exits 0 right away. Only when systemd runs and the unit exists;
-/// a second restart by the one-file script is harmless. Never prints a secret.
+/// line of output is flushed. An installed unit from before 1.4.28 still has ExecStop
+/// `pkill -f "rustdesk --"`, which also matches this `rustdesk --import-setup` -- so SIGTERM
+/// is ignored for the few microseconds left (the 1.4.28 unit anchors the pattern to the
+/// service's own processes). Only when systemd runs and the unit exists; a second restart
+/// by the one-file script is harmless. A failed systemctl call says so and exits 1.
+/// Never prints a secret.
 #[cfg(target_os = "linux")]
 fn nemo_linux_restart_service_last() -> ! {
     use std::io::Write;
@@ -1416,19 +1418,31 @@ fn nemo_linux_restart_service_last() -> ! {
         std::io::stdout().flush().ok();
         std::process::exit(0);
     }
-    println!("The TBFDesk service is being restarted to use the new key.");
-    log::info!("unattended provisioning: restarting the service (systemctl --no-block try-restart rustdesk)");
     std::io::stdout().flush().ok();
     std::io::stderr().flush().ok();
     unsafe {
         hbb_common::libc::signal(hbb_common::libc::SIGTERM, hbb_common::libc::SIG_IGN);
     }
-    let _ = std::process::Command::new("systemctl")
+    // --no-block: systemctl only queues the restart, so it returns before the stop runs.
+    let queued = std::process::Command::new("systemctl")
         .args(["--no-block", "try-restart", "rustdesk"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !queued {
+        println!(
+            "Could not restart the TBFDesk service: run `sudo systemctl restart rustdesk` (or reboot) so it uses the new key."
+        );
+        log::warn!("unattended provisioning: systemctl --no-block try-restart rustdesk failed");
+        std::io::stdout().flush().ok();
+        std::process::exit(1);
+    }
+    println!("The TBFDesk service is being restarted to use the new key.");
+    log::info!("unattended provisioning: service restart queued (systemctl --no-block try-restart rustdesk)");
+    std::io::stdout().flush().ok();
     std::process::exit(0);
 }
 
