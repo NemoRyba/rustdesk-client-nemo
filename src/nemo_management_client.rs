@@ -2261,9 +2261,26 @@ fn note_auto_update_withheld(withheld: bool) {
 /// 1.4.29: a machine the administrator removed or whose claim was denied is no longer
 /// managed: automatic updates off now, not at the next accepted policy.
 fn switch_off_auto_update(why: &str) {
-    if Config::get_option(OPTION_NEMO_AUTO_UPDATE) == "Y" {
-        Config::set_option(OPTION_NEMO_AUTO_UPDATE.to_owned(), String::new());
-        log::warn!("Nemo management: automatic updates switched OFF: {}", why);
+    if Config::get_option(OPTION_NEMO_AUTO_UPDATE) != "Y" {
+        return;
+    }
+    // The policy's value sits in OVERWRITE_SETTINGS, which get_option reads first;
+    // set_option alone is refused there and would leave the updater on until a restart.
+    drop_auto_update_from_policy_maps();
+    Config::set_option(OPTION_NEMO_AUTO_UPDATE.to_owned(), String::new());
+    // ...and out of the cached blob, or the restart's restore would switch it on again.
+    let mut cached = previous_policy();
+    if cached.options.remove(OPTION_NEMO_AUTO_UPDATE).is_some() {
+        if let Ok(text) = canonical_policy_json(&policy_for_storage(&cached)) {
+            Config::set_option(OPTION_NEMO_MANAGEMENT_LAST_POLICY.to_owned(), text);
+        }
+    }
+    log::warn!("Nemo management: automatic updates switched OFF: {}", why);
+}
+
+fn drop_auto_update_from_policy_maps() {
+    if let Some(scope) = option_scope(OPTION_NEMO_AUTO_UPDATE) {
+        clear_policy_option(scope, OPTION_NEMO_AUTO_UPDATE);
     }
 }
 
@@ -3093,6 +3110,21 @@ mod outage_grace_tests {
         clear_applied_policy(&ManagementPolicy::default());
         assert!(config::DEFAULT_SETTINGS.read().unwrap().get(OPTION_NEMO_OUTBOUND_ENABLED).is_none());
         assert!(crate::client::nemo_outbound_decision("987654321").is_ok());
+    }
+
+    // 1.4.29 review: a policy-delivered "Y" lives in the policy maps; switching it off
+    // must take it out of them, or get_option keeps answering "Y" until a restart.
+    #[test]
+    fn auto_update_is_switched_off_in_the_policy_layer() {
+        use super::{apply_policy_option, drop_auto_update_from_policy_maps, option_scope, OPTION_NEMO_AUTO_UPDATE};
+        use hbb_common::config::{self, Config};
+        let scope = option_scope(OPTION_NEMO_AUTO_UPDATE).expect("a management setting");
+        apply_policy_option(scope, OPTION_NEMO_AUTO_UPDATE, "Y", false);
+        assert_eq!(Config::get_option(OPTION_NEMO_AUTO_UPDATE), "Y");
+        drop_auto_update_from_policy_maps();
+        assert!(config::OVERWRITE_SETTINGS.read().unwrap().get(OPTION_NEMO_AUTO_UPDATE).is_none());
+        assert!(config::DEFAULT_SETTINGS.read().unwrap().get(OPTION_NEMO_AUTO_UPDATE).is_none());
+        assert_ne!(Config::get_option(OPTION_NEMO_AUTO_UPDATE), "Y");
     }
 
     #[test]

@@ -101,6 +101,10 @@ pub fn collect(log_root: &Path, header: &[String]) -> (String, Vec<PathBuf>) {
     let sources = [
         ("main window", log_root.to_path_buf(), false),
         ("sessions (direct / relay decisions)", log_root.join("connect"), true),
+        // 1.4.29: the service side -- incoming connections and the "pre-login limit" lines
+        // (nemo_prelogin). On Windows it is the service profile's log, which a user may not
+        // be allowed to read: the line then names the file to fetch as administrator.
+        ("service (incoming connections, pre-login limits)", service_log_dir(log_root), false),
     ];
     for (what, dir, with_head) in sources {
         out.push(String::new());
@@ -133,6 +137,25 @@ pub fn collect(log_root: &Path, header: &[String]) -> (String, Vec<PathBuf>) {
         }
     }
     (out.join("\n"), read)
+}
+
+/// Where the service process (`--server`) writes its log. Linux / not installed: the
+/// `server` folder next to the window's log. Windows (installed): the LocalService profile
+/// (hbb_common config::patch maps systemprofile there).
+fn service_log_dir(log_root: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let app = hbb_common::config::APP_NAME.read().unwrap().clone();
+        return PathBuf::from(root)
+            .join("ServiceProfiles")
+            .join("LocalService")
+            .join("AppData")
+            .join("Roaming")
+            .join(app)
+            .join("log")
+            .join("server");
+    }
+    log_root.join("server")
 }
 
 /// Open `dir` in the platform's file manager. Not `open_url`: on Linux that prefers
@@ -217,6 +240,23 @@ mod tests {
         // Short logs are kept whole, with no marker.
         let short = head_and_tail("a\nb\nc\n", SESSION_HEAD_LINES, TAIL_LINES);
         assert_eq!(short, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_service_log_with_the_pre_login_limit_lines_is_included() {
+        let root = std::env::temp_dir().join("tbfdesk-nemo-logs-test-service");
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(root.join("server")).unwrap();
+        fs::write(root.join("tbfdesk_rCURRENT.log"), "main\n").unwrap();
+        fs::write(
+            root.join("server").join("tbfdesk_rCURRENT.log"),
+            "Direct port 21118: refused a connection from 192.0.2.7:5000 (pre-login limit: 4 connections from this address are still logging in, limit 4)\n",
+        )
+        .unwrap();
+        let (text, read) = collect(&root, &[]);
+        assert_eq!(read.len(), 2);
+        assert!(text.contains("pre-login limit"));
+        assert!(text.contains("===== service (incoming connections, pre-login limits)"));
     }
 
     #[test]
