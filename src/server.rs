@@ -255,11 +255,20 @@ pub async fn create_tcp_connection_limited(
         match timeout(CONNECT_TIMEOUT, stream.next()).await? {
             Some(res) => {
                 let bytes = res.map_err(|e| {
+                    let text = e.to_string();
                     hbb_common::anyhow::anyhow!(
-                        "{} connection from {}: handshake read failed: {}",
+                        "{} connection from {}: handshake read failed: {}{}",
                         path,
                         addr,
-                        e
+                        text,
+                        if text.contains("Too big packet") {
+                            format!(
+                                " (pre-login limit: frames up to {} bytes until the login succeeds)",
+                                crate::nemo_prelogin::PRELOGIN_MAX_FRAME
+                            )
+                        } else {
+                            String::new()
+                        }
                     )
                 })?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
