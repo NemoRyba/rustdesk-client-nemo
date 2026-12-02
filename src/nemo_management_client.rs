@@ -1438,6 +1438,7 @@ fn sync_policy() -> ResultType<()> {
         }
         if http.status_code == 403 && lowered.contains("claim was denied") {
             crate::common::nemo_set_claim_status(crate::common::NEMO_CLAIM_DENIED);
+            switch_off_auto_update("an administrator denied this machine's device-key claim (not managed)");
             if device_key_rejection_log_due() {
                 log::error!(
                     "Nemo management: an administrator DENIED this machine's device-key claim (HTTP 403: {}). It will not ask again: the denial has to be cleared, or a new key issued, in the dashboard. (repeats at most once per minute)",
@@ -1587,7 +1588,14 @@ fn sync_policy() -> ResultType<()> {
         .unwrap_or_default();
     let policy_ref = payload.policy_ref.clone();
     let issued_ts = payload.issued_ts;
-    if let Err(err) = apply_policy(payload.policy) {
+    let mut policy = payload.policy;
+    // 1.4.29: automatic updates only on MANAGED machines -- ones whose poll proved an
+    // approved device key, which is exactly when the server seals the answer. A policy
+    // that arrives unsealed (server key only; a server with "Require a provisioned device
+    // key" off) cannot switch them on, whatever it says. Server 1.1.22 withholds the key
+    // itself; this covers older servers.
+    note_auto_update_withheld(withhold_auto_update_unless_managed(&mut policy, was_sealed));
+    if let Err(err) = apply_policy(policy) {
         note_policy_refused("apply-failed", issued_ts);
         return Err(err);
     }
@@ -2223,12 +2231,49 @@ fn verify_removed_notice(
     Ok(p.issued_ts)
 }
 
+/// Pure: drop `nemo-auto-update` from a policy that did not arrive sealed to this
+/// machine's device key (`apply_policy` then clears the stored value: clear-on-omit).
+/// True when a "Y" was withheld.
+fn withhold_auto_update_unless_managed(policy: &mut ManagementPolicy, was_sealed: bool) -> bool {
+    if was_sealed {
+        return false;
+    }
+    policy
+        .options
+        .remove(OPTION_NEMO_AUTO_UPDATE)
+        .map_or(false, |v| v == "Y")
+}
+
+/// Logs the managed/unmanaged decision on a change only (polls repeat every 30 s).
+fn note_auto_update_withheld(withheld: bool) {
+    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let now = if withheld { 2 } else { 1 };
+    if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) == now || !withheld {
+        return;
+    }
+    log::warn!(
+        "Nemo management: automatic updates stay OFF on this computer although its policy turns them on: \
+         the policy arrived without device-key proof, so this is not a managed machine (Key auth \"server key only\" \
+         in the dashboard). Import the setup string from the dashboard (Settings -> Device keys) and approve the machine to make it managed."
+    );
+}
+
+/// 1.4.29: a machine the administrator removed or whose claim was denied is no longer
+/// managed: automatic updates off now, not at the next accepted policy.
+fn switch_off_auto_update(why: &str) {
+    if Config::get_option(OPTION_NEMO_AUTO_UPDATE) == "Y" {
+        Config::set_option(OPTION_NEMO_AUTO_UPDATE.to_owned(), String::new());
+        log::warn!("Nemo management: automatic updates switched OFF: {}", why);
+    }
+}
+
 /// A verified removal: no enabler survives, restrictions stay, the window shows why. Acts
 /// and logs on the transition only (the server repeats the notice on every poll).
 fn apply_removed_notice(issued_ts: u64) {
     let already = removed_marker_present()
         && crate::common::nemo_claim_status() == crate::common::NEMO_CLAIM_REMOVED;
     drop_cached_enablers("this machine was removed by the administrator");
+    switch_off_auto_update("this machine was removed by the administrator (not managed any more)");
     crate::common::nemo_set_claim_status(crate::common::NEMO_CLAIM_REMOVED);
     set_policy_problem("removed");
     if already {
@@ -2367,6 +2412,30 @@ fn option_scope(key: &str) -> Option<ManagedOptionScope> {
 #[cfg(test)]
 mod tests {
     use hbb_common::sodiumoxide::crypto::{sealedbox, sign};
+
+    // 1.4.29: automatic updates only when the policy proved this machine's device key
+    // (sealed); an unsealed "Y" is dropped so apply_policy's clear-on-omit switches it off.
+    #[test]
+    fn auto_update_withheld_unless_sealed() {
+        use super::{withhold_auto_update_unless_managed, ManagementPolicy, OPTION_NEMO_AUTO_UPDATE};
+        let mk = |v: &str| {
+            let mut p = ManagementPolicy { allow_user_override: true, options: Default::default() };
+            p.options.insert(OPTION_NEMO_AUTO_UPDATE.to_owned(), v.to_owned());
+            p.options.insert("direct-server".to_owned(), "Y".to_owned());
+            p
+        };
+        let mut sealed = mk("Y");
+        assert!(!withhold_auto_update_unless_managed(&mut sealed, true));
+        assert_eq!(sealed.options.get(OPTION_NEMO_AUTO_UPDATE).map(String::as_str), Some("Y"));
+        let mut unsealed = mk("Y");
+        assert!(withhold_auto_update_unless_managed(&mut unsealed, false));
+        assert!(!unsealed.options.contains_key(OPTION_NEMO_AUTO_UPDATE));
+        assert_eq!(unsealed.options.get("direct-server").map(String::as_str), Some("Y"));
+        // An unsealed "N" is dropped too (same effect: off), but nothing was withheld.
+        let mut off = mk("N");
+        assert!(!withhold_auto_update_unless_managed(&mut off, false));
+        assert!(!off.options.contains_key(OPTION_NEMO_AUTO_UPDATE));
+    }
 
     // S-B/S-DUALKEY step 3: a payload the SERVER sealed to our device pubkey
     // (Ed25519 -> Curve25519 -> sealedbox) is opened by our device secret key, and

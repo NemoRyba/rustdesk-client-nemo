@@ -332,6 +332,11 @@ pub struct Connection {
     #[cfg(windows)]
     portable: PortableState,
     from_switch: bool,
+    // 1.4.29 (nemo_prelogin): the direct-port slot, held until the login succeeds;
+    // when the connection started; whether a login request has arrived yet.
+    pre_login_slot: Option<crate::nemo_prelogin::Slot>,
+    started_at: std::time::Instant,
+    login_request_seen: bool,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -463,6 +468,7 @@ impl Connection {
         server: super::ServerPtrWeak,
         control_permissions: Option<ControlPermissions>,
         path: &'static str,
+        pre_login_slot: Option<crate::nemo_prelogin::Slot>,
     ) {
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -564,6 +570,9 @@ impl Connection {
             #[cfg(windows)]
             portable: Default::default(),
             from_switch: false,
+            pre_login_slot,
+            started_at: std::time::Instant::now(),
+            login_request_seen: false,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -651,8 +660,12 @@ impl Connection {
             },
         );
 
+        // 1.4.29: the input thread starts with the login (top of the loop below), not with
+        // the connection -- one OS thread per connection that never logs in was the cost
+        // of a connection flood. Input sent before is queued in the channel; none is
+        // handled before the login anyway.
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        let mut input_thread_args = Some((_rx_input, tx_cloned));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -678,6 +691,12 @@ impl Connection {
         }
 
         loop {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if conn.authorized {
+                if let Some((rx_input, tx_input_thread)) = input_thread_args.take() {
+                    std::thread::spawn(move || Self::handle_input(rx_input, tx_input_thread));
+                }
+            }
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
@@ -938,6 +957,18 @@ impl Connection {
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
+                                if !conn.authorized {
+                                    // e.g. a frame over the pre-login cap (nemo_prelogin):
+                                    // the codec error names both sizes.
+                                    log::warn!(
+                                        "{} connection #{} from {} closed before login: {} (pre-login limit: frames up to {} bytes until the login succeeds)",
+                                        conn.path,
+                                        conn.inner.id(),
+                                        conn.ip,
+                                        err,
+                                        crate::nemo_prelogin::PRELOGIN_MAX_FRAME
+                                    );
+                                }
                                 conn.on_close(&err.to_string(), true).await;
                                 break;
                             },
@@ -1106,6 +1137,24 @@ impl Connection {
                     }
                 }
                 _ = second_timer.tick() => {
+                    if !conn.authorized {
+                        if let Some((reason, text)) = crate::nemo_prelogin::deadline_passed(
+                            conn.started_at,
+                            conn.login_request_seen,
+                            std::time::Instant::now(),
+                        ) {
+                            log::warn!(
+                                "{} connection #{} from {} closed: {}",
+                                conn.path,
+                                conn.inner.id(),
+                                conn.ip,
+                                text
+                            );
+                            conn.send_close_reason_no_retry(reason).await;
+                            conn.on_close(reason, true).await;
+                            break;
+                        }
+                    }
                     #[cfg(windows)]
                     conn.portable_check();
                     #[cfg(target_os = "linux")]
@@ -1735,6 +1784,10 @@ impl Connection {
             return false;
         }
         self.authorized = true;
+        // 1.4.29: logged in -- the normal framing again (video, file transfer), and the
+        // direct-port slot is free for the next caller.
+        self.stream.set_max_packet_length(usize::MAX);
+        self.pre_login_slot.take();
         let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
         } else if self.port_forward_socket.is_some() {
@@ -2966,6 +3019,7 @@ impl Connection {
         }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
+            self.login_request_seen = true;
             // A new login must pass its own credential step before a 2FA code counts.
             self.tfa_requested = false;
             self.handle_login_request_without_validation(&lr).await;

@@ -200,7 +200,24 @@ pub async fn create_tcp_connection(
     control_permissions: Option<ControlPermissions>,
     path: &'static str,
 ) -> ResultType<()> {
+    create_tcp_connection_limited(server, stream, addr, secure, control_permissions, path, None)
+        .await
+}
+
+/// `create_tcp_connection` holding a direct-port slot (`nemo_prelogin`) until the login.
+pub async fn create_tcp_connection_limited(
+    server: ServerPtr,
+    stream: Stream,
+    addr: SocketAddr,
+    secure: bool,
+    control_permissions: Option<ControlPermissions>,
+    path: &'static str,
+    pre_login_slot: Option<crate::nemo_prelogin::Slot>,
+) -> ResultType<()> {
     let mut stream = stream;
+    // 1.4.29: nothing the peer sends before the login may be bigger than this (was ~1 GiB:
+    // the codec has no cap of its own). Lifted in Connection once the login succeeds.
+    stream.set_max_packet_length(crate::nemo_prelogin::PRELOGIN_MAX_FRAME);
     let id = server.write().unwrap().get_new_id();
     let (sk, pk) = Config::get_key_pair();
     // H3: the controlled side must never serve an unencryptable session when policy
@@ -237,7 +254,14 @@ pub async fn create_tcp_connection(
         timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await??;
         match timeout(CONNECT_TIMEOUT, stream.next()).await? {
             Some(res) => {
-                let bytes = res?;
+                let bytes = res.map_err(|e| {
+                    hbb_common::anyhow::anyhow!(
+                        "{} connection from {}: handshake read failed: {}",
+                        path,
+                        addr,
+                        e
+                    )
+                })?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::PublicKey(pk)) = msg_in.union {
                         if pk.asymmetric_value.len() == box_::PUBLICKEYBYTES {
@@ -298,6 +322,7 @@ pub async fn create_tcp_connection(
         Arc::downgrade(&server),
         control_permissions,
         path,
+        pre_login_slot,
     )
     .await;
     Ok(())

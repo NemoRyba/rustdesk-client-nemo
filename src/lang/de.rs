@@ -1069,5 +1069,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Invalid token", "Die Anmeldung ist nicht mehr gültig. Bitte erneut anmelden."),
         ("you are not permitted to connect to this computer", "Sie dürfen sich nicht mit diesem Computer verbinden."),
         ("log in to TBFDesk to connect", "Bitte melden Sie sich bei TBFDesk an, um eine Verbindung herzustellen."),
+        ("No login request in time", "Die Gegenseite hat die Verbindung getrennt: Es kam keine Anmeldung (Zeitlimit 2 Minuten)."),
+        ("Login not completed in time", "Die Gegenseite hat die Verbindung getrennt: Die Anmeldung wurde nicht innerhalb von 10 Minuten abgeschlossen (Passwort, 2FA oder Annehmen). Bitte erneut verbinden."),
     ].iter().cloned().collect();
 }

@@ -933,15 +933,36 @@ async fn direct_server(server: ServerPtr) {
                 continue;
             }
             if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
+                // 1.4.29: a slot per connection that has not logged in yet (16 in all, 4
+                // per address). Without one the stream is dropped here, before the
+                // handshake; the refusal is logged (throttled) by try_acquire_direct.
+                let Some(slot) = crate::nemo_prelogin::try_acquire_direct(addr, port) else {
+                    drop(stream);
+                    continue;
+                };
                 stream.set_nodelay(true).ok();
-                log::info!("direct access from {}", addr);
+                // Throttled per address: a scanner opening thousands of connections that
+                // each fit a free slot would otherwise write a line per connection.
+                let src = crate::nemo_prelogin::source_key(addr.ip());
+                if let Some(left_out) = crate::nemo_prelogin::log_due(&format!("accept {}", src)) {
+                    if left_out > 0 {
+                        log::info!(
+                            "direct access from {} (+{} more connections from this address in the last minute)",
+                            addr,
+                            left_out
+                        );
+                    } else {
+                        log::info!("direct access from {}", addr);
+                    }
+                }
                 let local_addr = stream
                     .local_addr()
                     .unwrap_or(Config::get_any_listen_addr(true));
                 let server = server.clone();
                 tokio::spawn(async move {
-                    allow_err!(
-                        crate::server::create_tcp_connection(
+                    // Was allow_err! (debug level: a refused handshake left no trace in a
+                    // normal log). The error is why the session never started.
+                    if let Err(err) = crate::server::create_tcp_connection_limited(
                             server,
                             hbb_common::Stream::from(stream, local_addr),
                             addr,
@@ -957,9 +978,25 @@ async fn direct_server(server: ServerPtr) {
                             true,
                             None, // Direct connections don't have control_permissions
                             "direct",
+                            Some(slot),
                         )
                         .await
-                    );
+                    {
+                        if let Some(left_out) =
+                            crate::nemo_prelogin::log_due(&format!("ended {}", src))
+                        {
+                            log::warn!(
+                                "Direct port: the connection from {} ended before a session started: {}{}",
+                                addr,
+                                err,
+                                if left_out > 0 {
+                                    format!(" (+{} more from this address in the last minute)", left_out)
+                                } else {
+                                    String::new()
+                                }
+                            );
+                        }
+                    }
                 });
             } else {
                 sleep(0.1).await;

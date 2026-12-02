@@ -4643,6 +4643,18 @@ pub const OPTION_NEMO_VIEW_STYLE_CHOSEN: &str = "nemo-view-style-chosen";
 /// the lab: the relay-only refusal was retried and the session came up over the relay.
 pub const FORCED_DIRECT_FAILED: &str = "Direct connection to ";
 
+/// Close reasons the controlled side sends (src/server/connection.rs, nemo_prelogin) that
+/// a reconnect cannot fix. The controller shows them and does NOT reconnect by itself.
+/// 1.4.29: the first two were meant as no-retry closes from the start, but contain none
+/// of the words check_if_retry excludes, so the controller kept reconnecting after an
+/// administrator ended its session or the remote machine stopped its service.
+pub const NEMO_NO_RETRY_CLOSE_REASONS: &[&str] = &[
+    "Session ended by the TBF server",
+    "the remote machine stopped its TBFDesk service",
+    "No login request in time",
+    "Login not completed in time",
+];
+
 /// Check if the given message is an error and can be retried.
 ///
 /// # Arguments
@@ -4653,6 +4665,7 @@ pub const FORCED_DIRECT_FAILED: &str = "Direct connection to ";
 #[inline]
 pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: bool) -> bool {
     !text.starts_with(FORCED_DIRECT_FAILED)
+        && !NEMO_NO_RETRY_CLOSE_REASONS.iter().any(|r| text.contains(r))
         && msgtype == "error"
         && title == "Connection Error"
         && ((text.contains("10054") || text.contains("104")) && retry_for_relay
@@ -5075,6 +5088,33 @@ mod nemo_h33_tests {
         }
         // Unchanged for everything else: a plain reset during a normal session retries.
         assert!(check_if_retry("error", "Connection Error", "Reset by the peer", false));
+    }
+
+    // 1.4.29: the TBFDesk closes a reconnect cannot fix -- exactly the texts the
+    // controlled side sends -- are shown, not retried.
+    #[test]
+    fn nemo_final_close_reasons_are_not_retried() {
+        let t0 = std::time::Instant::now();
+        let first = crate::nemo_prelogin::deadline_passed(
+            t0,
+            false,
+            t0 + crate::nemo_prelogin::FIRST_LOGIN_REQUEST_DEADLINE,
+        )
+        .unwrap()
+        .0;
+        let late = crate::nemo_prelogin::deadline_passed(t0, true, t0 + crate::nemo_prelogin::LOGIN_DEADLINE)
+            .unwrap()
+            .0;
+        for text in [
+            "Session ended by the TBF server: your access was revoked",
+            "Session ended: the remote machine stopped its TBFDesk service",
+            first,
+            late,
+        ] {
+            for retry_for_relay in [false, true] {
+                assert!(!check_if_retry("error", "Connection Error", text, retry_for_relay), "{text}");
+            }
+        }
     }
 }
 

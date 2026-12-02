@@ -51,6 +51,8 @@ pub mod nemo_setup;
 // endpoint pushed to it simply finds an empty map.
 pub mod nemo_direct;
 pub mod nemo_control;
+// 1.4.29: slots, frame cap and deadlines for incoming connections before the login.
+pub mod nemo_prelogin;
 // Uninstall "and delete the configuration" (Windows prompt / --purge-config, Linux purge).
 pub mod nemo_purge;
 // "Open log folder" / "Copy recent log" in the ⋮ menu: the main log and the session log
