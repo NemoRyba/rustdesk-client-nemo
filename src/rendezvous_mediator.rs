@@ -933,6 +933,9 @@ async fn direct_server(server: ServerPtr) {
                 continue;
             }
             if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
+                // The listener is dual-stack: an IPv4 caller arrives as [::ffff:a.b.c.d].
+                // Plain a.b.c.d in every log line below, as Connection already does.
+                let addr = hbb_common::try_into_v4(addr);
                 // 1.4.29: a slot per connection that has not logged in yet (16 in all, 4
                 // per address). Without one the stream is dropped here, before the
                 // handshake; the refusal is logged (throttled) by try_acquire_direct.
